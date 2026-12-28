@@ -16,7 +16,13 @@ fn fetch_health(base: &str) -> String {
         if let Ok(tok) = std::env::var("HORSE_TOKEN") { req = req.bearer_auth(tok); }
         if let Ok(resp) = req.send() {
             if let Ok(text) = resp.text() {
-                return format!("{health} | analysis: {}", &text[..text.len().min(300)]);
+                let mut out = format!("{health} | analysis: {}", &text[..text.len().min(300)]);
+                let mut req2 = client.get(format!("{base}/engagements/{eng}/consistency"));
+                if let Ok(tok) = std::env::var("HORSE_TOKEN") { req2 = req2.bearer_auth(tok); }
+                if let Ok(r2) = req2.send() {
+                    if let Ok(t2) = r2.text() { out.push_str(&format!(" | consistency: {}", &t2[..t2.len().min(160)])); }
+                }
+                return out;
             }
         }
     }

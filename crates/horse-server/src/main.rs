@@ -52,8 +52,17 @@ async fn main() {
         println!("{}", serde_json::json!({"marked_unavailable_legacy": marked}));
         return;
     }
+    if args.get(1).map(String::as_str) == Some("consistency-check") {
+        // Canonical-state verification: exit 1 when derived history disagrees.
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL required for consistency-check");
+        let pool = PgPoolOptions::new().max_connections(2).connect(&url).await.expect("connect PostgreSQL");
+        let eng: Option<uuid::Uuid> = args.get(2).and_then(|s| s.parse().ok());
+        let report = horse_server::consistency::check(&pool, eng).await.expect("consistency check");
+        println!("{}", report);
+        std::process::exit(if report["consistent"].as_bool().unwrap_or(false) { 0 } else { 1 });
+    }
     if args.get(1).map(String::as_str) != Some("serve") {
-        eprintln!("usage: horse-server serve [--port 8000] | horse-server verify-vault");
+        eprintln!("usage: horse-server serve [--port 8000] | verify-vault | consistency-check | mark-unavailable");
         std::process::exit(2);
     }
     let port: u16 = args.iter().position(|a| a == "--port")

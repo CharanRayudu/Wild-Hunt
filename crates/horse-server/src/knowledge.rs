@@ -35,6 +35,8 @@ pub async fn propose_knowledge(pool: &PgPool, actor: &str, role: Role, engagemen
         .bind(serde_json::json!(source_refs)).bind(actor).execute(&mut *tx).await.map_err(unavailable)?;
     sqlx::query("INSERT INTO knowledge_versions(id,knowledge_id,version,body,changed_by,change_reason,source_refs,approval_status_at_version) VALUES ($1,$2,1,$3,$4,'initial proposal',$5,'proposed')")
         .bind(Uuid::new_v4()).bind(id).bind(body).bind(actor).bind(serde_json::json!(source_refs)).execute(&mut *tx).await.map_err(unavailable)?;
+    sqlx::query("INSERT INTO knowledge_transitions(knowledge_id,from_status,to_status,from_version,to_version,actor,reason) VALUES ($1,NULL,'proposed',NULL,1,$2,'initial proposal')")
+        .bind(id).bind(actor).execute(&mut *tx).await.map_err(unavailable)?;
     policy::audit_tx(&mut tx, actor, role.as_str(), "propose_knowledge", &id.to_string(), "accepted").await?;
     tx.commit().await.map_err(unavailable)?;
     Ok(serde_json::json!({"id": id, "approval_status": "proposed", "version": 1}))
@@ -49,6 +51,9 @@ pub async fn approve_knowledge(pool: &PgPool, actor: &str, role: Role, knowledge
     let n = sqlx::query("UPDATE knowledge_items SET approval_status='approved', approved_by=$1, updated_at=now() WHERE id=$2 AND approval_status='proposed'")
         .bind(actor).bind(knowledge_id).execute(&mut *tx).await.map_err(unavailable)?;
     if n.rows_affected() == 0 { return Err(HorseError::Conflict("knowledge not in proposed state".into())); }
+    let ver: (i32,) = sqlx::query_as("SELECT version FROM knowledge_items WHERE id=$1").bind(knowledge_id).fetch_one(&mut *tx).await.map_err(unavailable)?;
+    sqlx::query("INSERT INTO knowledge_transitions(knowledge_id,from_status,to_status,from_version,to_version,actor) VALUES ($1,'proposed','approved',$2,$2,$3)")
+        .bind(knowledge_id).bind(ver.0).bind(actor).execute(&mut *tx).await.map_err(unavailable)?;
     policy::audit_tx(&mut tx, actor, role.as_str(), "approve_knowledge", &knowledge_id.to_string(), "accepted").await?;
     tx.commit().await.map_err(unavailable)?;
     Ok(serde_json::json!({"id": knowledge_id, "approval_status": "approved"}))
@@ -62,6 +67,8 @@ pub async fn revoke_knowledge(pool: &PgPool, actor: &str, role: Role, knowledge_
     let n = sqlx::query("UPDATE knowledge_items SET approval_status='revoked', revoked_at=now(), revocation_reason=$1, updated_at=now() WHERE id=$2 AND approval_status != 'revoked'")
         .bind(reason).bind(knowledge_id).execute(&mut *tx).await.map_err(unavailable)?;
     if n.rows_affected() == 0 { return Err(HorseError::Conflict("knowledge already revoked or unknown".into())); }
+    sqlx::query("INSERT INTO knowledge_transitions(knowledge_id,from_status,to_status,actor,reason) SELECT $1, approval_status, 'revoked', $2, $3 FROM knowledge_items WHERE id=$1")
+        .bind(knowledge_id).bind(actor).bind(reason).execute(&mut *tx).await.map_err(unavailable)?;
     policy::audit_tx(&mut tx, actor, role.as_str(), "revoke_knowledge", &knowledge_id.to_string(), "accepted").await?;
     tx.commit().await.map_err(unavailable)?;
     Ok(serde_json::json!({"id": knowledge_id, "approval_status": "revoked"}))
@@ -74,9 +81,9 @@ pub async fn correct_knowledge(pool: &PgPool, actor: &str, role: Role, knowledge
         return Err(HorseError::Denied("role may not correct knowledge".into()));
     }
     let mut tx = pool.begin().await.map_err(unavailable)?;
-    let cur: Option<(i32,)> = sqlx::query_as("SELECT version FROM knowledge_items WHERE id=$1 FOR UPDATE")
+    let cur: Option<(i32, String)> = sqlx::query_as("SELECT version, approval_status FROM knowledge_items WHERE id=$1 FOR UPDATE")
         .bind(knowledge_id).fetch_optional(&mut *tx).await.map_err(unavailable)?;
-    let (v,) = cur.ok_or_else(|| HorseError::NotFound("unknown knowledge".into()))?;
+    let (v, prev_status) = cur.ok_or_else(|| HorseError::NotFound("unknown knowledge".into()))?;
     sqlx::query("UPDATE knowledge_items SET body=$1, version=$2, approval_status='proposed', approved_by=NULL, updated_at=now() WHERE id=$3")
         .bind(new_body).bind(v + 1).bind(knowledge_id).execute(&mut *tx).await.map_err(unavailable)?;
     let refs: (serde_json::Value,) = sqlx::query_as("SELECT source_refs FROM knowledge_items WHERE id=$1")
@@ -84,6 +91,8 @@ pub async fn correct_knowledge(pool: &PgPool, actor: &str, role: Role, knowledge
     sqlx::query("INSERT INTO knowledge_versions(id,knowledge_id,version,body,changed_by,change_reason,source_refs,approval_status_at_version) VALUES ($1,$2,$3,$4,$5,$6,$7,'proposed')")
         .bind(Uuid::new_v4()).bind(knowledge_id).bind(v + 1).bind(new_body).bind(actor).bind(reason).bind(refs.0)
         .execute(&mut *tx).await.map_err(unavailable)?;
+    sqlx::query("INSERT INTO knowledge_transitions(knowledge_id,from_status,to_status,from_version,to_version,actor,reason) VALUES ($1,$2,'proposed',$3,$4,$5,$6)")
+        .bind(knowledge_id).bind(prev_status).bind(v).bind(v + 1).bind(actor).bind(reason).execute(&mut *tx).await.map_err(unavailable)?;
     policy::audit_tx(&mut tx, actor, role.as_str(), "correct_knowledge", &knowledge_id.to_string(), "accepted").await?;
     tx.commit().await.map_err(unavailable)?;
     Ok(serde_json::json!({"id": knowledge_id, "version": v + 1, "approval_status": "proposed"}))
@@ -95,7 +104,7 @@ pub fn select_within_budget(items: Vec<(Uuid, String)>, budget_chars: usize) -> 
     let mut used = 0usize;
     let mut out = Vec::new();
     for (id, body) in items {
-        if used + body.len() <= budget_chars { used += body.len(); out.push((id, body)); }
+        let n = body.chars().count(); if used + n <= budget_chars { used += n; out.push((id, body)); }
     }
     out
 }
@@ -139,7 +148,7 @@ pub async fn run_offline_analysis(pool: &PgPool, actor: &str, role: Role, engage
     let mut tx = pool.begin().await.map_err(unavailable)?;
     sqlx::query("INSERT INTO analysis_runs(id,engagement_id,observation_ids,model_name,model_config,knowledge_ids,created_by,token_estimate,latency_ms) VALUES ($1,$2,$3,'offline-classifier', $4, $5, $6, $7, 0)")
         .bind(run_id).bind(engagement_id).bind(serde_json::json!(obs_ids))
-        .bind(serde_json::json!({"classifier": "marker-heuristic-0.1", "knowledge_budget_chars": 4000}))
+        .bind(serde_json::json!({"classifier": "marker-heuristic-0.1", "knowledge_budget_chars": 4000, "max_observations": max_obs, "token_budget": token_budget}))
         .bind(serde_json::json!(knowledge_ids)).bind(actor).bind(token_estimate)
         .execute(&mut *tx).await.map_err(unavailable)?;
     let mut filed = 0usize;
@@ -154,22 +163,48 @@ pub async fn run_offline_analysis(pool: &PgPool, actor: &str, role: Role, engage
             Some(m) => format!("evidence marker '{m}' present (digest {}); provisional interpretation only", &digest[..12.min(digest.len())]),
             None => "no heuristic marker; inconclusive, not clean".to_string(),
         };
-        sqlx::query("INSERT INTO interpretations(id,analysis_run_id,engagement_id,observation_id,interpretation,uncertainty,evidence_refs) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+        let krefs = relevant_knowledge(&text, &knowledge);
+        sqlx::query("INSERT INTO interpretations(id,analysis_run_id,engagement_id,observation_id,interpretation,uncertainty,evidence_refs,knowledge_refs) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
             .bind(Uuid::new_v4()).bind(run_id).bind(engagement_id).bind(oid).bind(interpretation)
             .bind("heuristic analysis of untrusted evidence content; human review required")
-            .bind(serde_json::json!([oid])).execute(&mut *tx).await.map_err(unavailable)?;
+            .bind(serde_json::json!([oid])).bind(serde_json::json!(krefs)).execute(&mut *tx).await.map_err(unavailable)?;
         filed += 1;
     }
     policy::audit_tx(&mut tx, actor, role.as_str(), "offline_analysis", &run_id.to_string(), "accepted").await?;
     tx.commit().await.map_err(unavailable)?;
     let latency_ms = started.elapsed().as_millis() as i32;
-    sqlx::query("UPDATE analysis_runs SET latency_ms=$1 WHERE id=$2").bind(latency_ms).bind(run_id)
+    // Canonical state: the stored run record must match what was reported.
+    let stored_status = if budget_exhausted { "incomplete_budget" } else { "completed" };
+    sqlx::query("UPDATE analysis_runs SET latency_ms=$1, status=$2, token_estimate=$3 WHERE id=$4")
+        .bind(latency_ms).bind(stored_status).bind(running_tokens).bind(run_id)
         .execute(pool).await.map_err(unavailable)?;
     Ok(serde_json::json!({"analysis_run_id": run_id, "interpretations": filed, "knowledge_used": knowledge_ids.len(),
         "token_estimate": token_estimate, "latency_ms": latency_ms,
         "status": if budget_exhausted { "incomplete_budget" } else { "completed" },
         "budgets": {"max_observations": max_obs, "token_budget": token_budget, "observations_available": total_obs},
         "note": "proposed interpretations only; no claims created, no dispositions changed"}))
+}
+
+/// Knowledge items actually relevant to one evidence text (token overlap
+/// with title/body), used for per-interpretation association.
+pub fn relevant_knowledge(text: &str, knowledge: &[serde_json::Value]) -> Vec<Uuid> {
+    let words: std::collections::HashSet<String> = text.to_lowercase().split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 3).map(str::to_string).collect();
+    knowledge.iter().filter_map(|k| {
+        let hay = format!("{} {}", k["title"].as_str().unwrap_or(""), k["body"].as_str().unwrap_or("")).to_lowercase();
+        let hit = hay.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 3).any(|w| words.contains(w));
+        if hit { k["id"].as_str().and_then(|s| s.parse().ok()) } else { None }
+    }).collect()
+}
+
+/// Immutable governance transition history for one knowledge item.
+pub async fn list_transitions(pool: &PgPool, knowledge_id: Uuid) -> Result<Vec<serde_json::Value>> {
+    let rows: Vec<(Option<String>, String, Option<i32>, Option<i32>, String, Option<String>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT from_status,to_status,from_version,to_version,actor,reason,created_at FROM knowledge_transitions WHERE knowledge_id=$1 ORDER BY created_at")
+        .bind(knowledge_id).fetch_all(pool).await.map_err(unavailable)?;
+    Ok(rows.into_iter().map(|(f, to, fv, tv, actor, why, at)| serde_json::json!({
+        "from_status": f, "to_status": to, "from_version": fv, "to_version": tv,
+        "actor": actor, "reason": why, "created_at": at })).collect())
 }
 
 /// Exact immutable version history for one knowledge item.
@@ -188,19 +223,35 @@ pub async fn interpretations_for_knowledge(pool: &PgPool, knowledge_id: Uuid) ->
     let status: Option<(String,)> = sqlx::query_as("SELECT approval_status FROM knowledge_items WHERE id=$1")
         .bind(knowledge_id).fetch_optional(pool).await.map_err(unavailable)?;
     let (kstatus,) = status.ok_or_else(|| HorseError::NotFound("unknown knowledge".into()))?;
-    let rows: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
-        "SELECT i.id, i.observation_id, i.interpretation, i.status FROM interpretations i \
-         JOIN analysis_runs r ON r.id = i.analysis_run_id WHERE r.knowledge_ids @> $1 ORDER BY i.created_at")
+    let rows: Vec<(Uuid, Uuid, String, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT i.id, i.observation_id, i.interpretation, i.status, i.knowledge_refs FROM interpretations i \
+         WHERE i.knowledge_refs @> $1 ORDER BY i.created_at")
         .bind(serde_json::json!([knowledge_id])).fetch_all(pool).await.map_err(unavailable)?;
-    Ok(serde_json::json!({"knowledge_id": knowledge_id, "knowledge_status": kstatus,
-        "interpretations": rows.into_iter().map(|(id, oid, text, st)| serde_json::json!({
-            "id": id, "observation_id": oid, "interpretation": text, "status": st,
-            "associated_knowledge_revoked": kstatus == "revoked" })).collect::<Vec<_>>()}))
+    let mut interps: Vec<serde_json::Value> = rows.into_iter().map(|(id, oid, text, st, _)| serde_json::json!({
+        "id": id, "observation_id": oid, "interpretation": text, "status": st, "association": "per_interpretation",
+        "associated_knowledge_revoked": kstatus == "revoked" })).collect();
+    if interps.is_empty() {
+        // Legacy rows written before per-interpretation refs: run-level, labeled as such.
+        let legacy: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
+            "SELECT i.id, i.observation_id, i.interpretation, i.status FROM interpretations i \
+             JOIN analysis_runs r ON r.id = i.analysis_run_id WHERE r.knowledge_ids @> $1 AND i.knowledge_refs = '[]' ORDER BY i.created_at")
+            .bind(serde_json::json!([knowledge_id])).fetch_all(pool).await.map_err(unavailable)?;
+        interps = legacy.into_iter().map(|(id, oid, text, st)| serde_json::json!({
+            "id": id, "observation_id": oid, "interpretation": text, "status": st, "association": "run_level_legacy",
+            "associated_knowledge_revoked": kstatus == "revoked" })).collect();
+    }
+    Ok(serde_json::json!({"knowledge_id": knowledge_id, "knowledge_status": kstatus, "interpretations": interps}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relevant_knowledge_matches_content() {
+        let ks = vec![serde_json::json!({"id": Uuid::new_v4(), "title": "Probe guidance", "body": "HealthCheckProbe artifacts expected"})];
+        assert_eq!(relevant_knowledge("healthcheckprobe stack trace seen", &ks).len(), 1);
+        assert!(relevant_knowledge("unrelated payment timeout", &ks).is_empty());
+    }
     #[test]
     fn budget_is_hard() {
         let items = vec![(Uuid::new_v4(), "x".repeat(50)), (Uuid::new_v4(), "y".repeat(50))];

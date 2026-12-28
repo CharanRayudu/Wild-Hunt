@@ -19,7 +19,7 @@ fi
 trap '[ -n "$S3PID" ] && kill "$S3PID" || true' EXIT
 out="$(cargo test --locked --workspace 2>&1)"
 echo "$out"
-for gate in phases_1_to_3_integration security_controls_regression s3_adapter_against_mock_s3 evidence_publication_gate concurrent_lifecycle_consistency s3_real_server_integration knowledge_governance; do
+for gate in phases_1_to_3_integration security_controls_regression s3_adapter_against_mock_s3 evidence_publication_gate concurrent_lifecycle_consistency s3_real_server_integration knowledge_governance consistency_and_deployed_behavior; do
   grep -q "$gate ... ok" <<<"$out" || { echo "acceptance: mandatory gate '$gate' did not pass" >&2; exit 1; }
 done
 echo "ACCEPTANCE: all mandatory gates ran and passed."

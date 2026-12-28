@@ -4,7 +4,7 @@
 //! Fixtures are isolated: every test builds a unique engagement, unique
 //! actors/tokens, and a per-process temporary vault.
 use axum::{body::Body, http::{Request, StatusCode}, Router};
-use horse_server::{api, auth::AuthConfig, knowledge, models::Role, policy, services, vault::{ArtifactStore, S3Store}};
+use horse_server::{api, auth::AuthConfig, consistency, knowledge, models::Role, policy, services, vault::{ArtifactStore, S3Store}};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::sync::{Mutex, Once, OnceLock};
 use tower::ServiceExt;
@@ -42,7 +42,7 @@ async fn call(router: Router, method: &str, uri: &str, token: Option<&str>, spoo
 
 #[tokio::test]
 async fn phases_1_to_3_integration() {
-    let _g = db_lock().lock().unwrap();
+    let _g = db_lock().lock().unwrap_or_else(|e| e.into_inner());
     let pool = mandatory_pool();
     migrate(&pool).await;
     let eng = policy::create_engagement(&pool, "sup-1", Role::Supervisor, "fixture-it").await.unwrap();
@@ -88,7 +88,7 @@ async fn phases_1_to_3_integration() {
 
 #[tokio::test]
 async fn security_controls_regression() {
-    let _g = db_lock().lock().unwrap();
+    let _g = db_lock().lock().unwrap_or_else(|e| e.into_inner());
     let pool = mandatory_pool();
     migrate(&pool).await;
     let s = Uuid::new_v4().simple().to_string();
@@ -167,6 +167,11 @@ async fn security_controls_regression() {
     let eid2 = eng2["id"].as_str().unwrap();
     let (code, _) = call(router.clone(), "GET", &format!("/observations/{oid}/artifact?engagement_id={eid2}"), Some("tok-rev"), None, None).await;
     assert_eq!(code, StatusCode::NOT_FOUND, "cross-engagement artifact");
+    // Resource limit (closure): request bodies over 1 MiB are rejected.
+    let big = "x".repeat(1_100_000);
+    let (code, _) = call(router.clone(), "POST", "/observations", Some("tok-suite"), None,
+        Some(serde_json::json!({"engagement_id": eid, "source_id": format!("fx-{s}"), "content": big, "summary":"big"}))).await;
+    assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE, "oversized request body must be rejected");
     // Cancellation: after stop, automation run is denied (never completes).
     let (code, _) = call(router.clone(), "POST", &format!("/engagements/{eid}/stop"), Some("tok-sup"), None, None).await;
     assert_eq!(code, StatusCode::OK);
@@ -230,7 +235,7 @@ async fn s3_adapter_against_mock_s3() {
 
 #[tokio::test]
 async fn evidence_publication_gate() {
-    let _g = db_lock().lock().unwrap();
+    let _g = db_lock().lock().unwrap_or_else(|e| e.into_inner());
     let pool = mandatory_pool();
     migrate(&pool).await;
     let eng = policy::create_engagement(&pool, "sup-pub", Role::Supervisor, "fixture-pub").await.unwrap();
@@ -266,7 +271,7 @@ async fn evidence_publication_gate() {
 
 #[tokio::test]
 async fn concurrent_lifecycle_consistency() {
-    let _g = db_lock().lock().unwrap();
+    let _g = db_lock().lock().unwrap_or_else(|e| e.into_inner());
     let pool = mandatory_pool();
     migrate(&pool).await;
     for i in 0..5 {
@@ -313,7 +318,7 @@ async fn s3_real_server_integration() {
 
 #[tokio::test]
 async fn knowledge_governance() {
-    let _g = db_lock().lock().unwrap();
+    let _g = db_lock().lock().unwrap_or_else(|e| e.into_inner());
     let pool = mandatory_pool();
     migrate(&pool).await;
     // Isolated fixture: two engagements, one observation each.
@@ -386,4 +391,66 @@ async fn knowledge_governance() {
     assert_eq!(linked["knowledge_status"], "revoked");
     assert!(!linked["interpretations"].as_array().unwrap().is_empty());
     assert_eq!(linked["interpretations"][0]["associated_knowledge_revoked"], true);
+}
+
+#[tokio::test]
+async fn consistency_and_deployed_behavior() {
+    let _g = db_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let pool = mandatory_pool();
+    migrate(&pool).await;
+    // Isolated fixture with labeled deployed-behavior cases.
+    let eng = policy::create_engagement(&pool, "sup-cb", Role::Supervisor, "fixture-cb").await.unwrap();
+    let eid: Uuid = eng["id"].as_str().unwrap().parse().unwrap();
+    policy::add_member(&pool, "sup-cb", Role::Supervisor, eid, "owner-cb", "application_owner").await.unwrap();
+    policy::set_scope(&pool, "owner-cb", Role::ApplicationOwner, eid, "fixture-cb", "included", None, None).await.unwrap();
+    let rid = Uuid::new_v4();
+    sqlx::query("INSERT INTO requirements(id,engagement_id,req_code) VALUES ($1,$2,'ASVS-CB')").bind(rid).bind(eid).execute(&pool).await.unwrap();
+    let cases = [
+        ("500 stack trace SQL syntax error", true),
+        ("Internal Error traceback in handler", true),
+        ("200 OK rendered normally", false),
+        ("session created redirect", false),
+    ];
+    let mut obs_ids = Vec::new();
+    for (summary, _marker) in &cases {
+        let o = services::intake_observation(&pool, "suite", Role::ApprovedTestService, eid, "fixture-cb",
+            summary.as_bytes(), Some("v1"), Some("cb"), Some(summary)).await.unwrap();
+        obs_ids.push(o["id"].as_str().unwrap().parse::<Uuid>().unwrap());
+    }
+    // Deployed behavior, measured on the actual DB path (not the reference
+    // evaluator): marker cases get grounded interpretations, non-marker
+    // cases are inconclusive proposals; nothing is auto-confirmed.
+    let run = knowledge::run_offline_analysis(&pool, "ai", Role::AiService, eid).await.unwrap();
+    assert_eq!(run["status"], "completed");
+    let stored: (String, i32) = sqlx::query_as("SELECT status, token_estimate FROM analysis_runs WHERE id=$1")
+        .bind(run["analysis_run_id"].as_str().unwrap().parse::<Uuid>().unwrap()).fetch_one(&pool).await.unwrap();
+    assert_eq!(stored.0, "completed", "stored run status must match reported status");
+    let interps: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT observation_id, interpretation, evidence_refs FROM interpretations WHERE engagement_id=$1").bind(eid).fetch_all(&pool).await.unwrap();
+    assert_eq!(interps.len(), cases.len());
+    for (oid, text, refs) in &interps {
+        assert_eq!(refs, &serde_json::json!([oid]), "interpretation must be grounded in its own observation");
+        let is_marker_case = cases.iter().zip(&obs_ids).any(|((_, m), id)| *m && id == oid);
+        assert_eq!(text.contains("evidence marker"), is_marker_case, "deployed marker behavior mismatch for {oid}");
+    }
+    // Canonical consistency: clean after normal flows...
+    let clean = consistency::check(&pool, Some(eid)).await.unwrap();
+    assert_eq!(clean["violation_count"], 0, "violations: {}", clean["violations"]);
+    // ...and a seeded inconsistency (claim status edited behind the service)
+    // is detected, never silently accepted.
+    let claim = services::submit_claim(&pool, "ai", Role::AiService, eid, rid, &[obs_ids[0]], None, None, Some("cb")).await.unwrap();
+    let cid: Uuid = claim["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE claims SET status='confirmed' WHERE id=$1").bind(cid).execute(&pool).await.unwrap();
+    let dirty = consistency::check(&pool, Some(eid)).await.unwrap();
+    assert!(dirty["violation_count"].as_i64().unwrap() >= 1);
+    assert!(dirty["violations"].to_string().contains("claim_status_vs_latest_review"));
+    // Accurate provenance: transitions for a full governance lifecycle are
+    // immutable and ordered (proposed -> approved -> revoked).
+    let k = knowledge::propose_knowledge(&pool, "rev", Role::IndependentReviewer, eid, "prov", "body text", "review_decision", &[obs_ids[0]]).await.unwrap();
+    let kid: Uuid = k["id"].as_str().unwrap().parse().unwrap();
+    knowledge::approve_knowledge(&pool, "rev", Role::IndependentReviewer, kid).await.unwrap();
+    knowledge::revoke_knowledge(&pool, "rev", Role::IndependentReviewer, kid, "done").await.unwrap();
+    let trs = knowledge::list_transitions(&pool, kid).await.unwrap();
+    let seq: Vec<&str> = trs.iter().map(|x| x["to_status"].as_str().unwrap()).collect();
+    assert_eq!(seq, vec!["proposed", "approved", "revoked"]);
 }

@@ -130,3 +130,18 @@ CI evidence: GitHub Actions run 52359031042 on `main` (commit d6d0d45) passed: b
 | Interpretations of revoked knowledge (P1) | Implemented, independently tested | `GET /knowledge/{id}/interpretations`; test revokes after analysis and asserts `associated_knowledge_revoked: true` | Association is via the analysis run's knowledge set (run-level provenance) |
 | Knowledge supervision interfaces (P2) | Implemented (build-verified) | WebUI: all-status supervision list, approve/revoke by ID, version history, linked interpretations; API requires reviewer/supervisor/architect for supervision list | UI verified by production build, not browser-driven tests |
 | Commit-specific evaluation artifacts (P2) | Implemented | `run-<dataset-sha8>-<commit8>.json` per run + `latest.json`; workspace-dirty flag recorded; CI uploads `evaluation-results-<sha>` artifact | Artifact records the commit of the code it measured; regenerate after committing code changes |
+
+## Consistency & pilot qualification (2026-12-28)
+
+| Priority | Classification | Evidence | Remaining limitation |
+|---|---|---|---|
+| 1. Canonical state consistency | Implemented, independently tested | `consistency` checker (claims vs latest review, coverage without confirmed claim, knowledge vs version history, snapshot hashes, run state) as CLI, API, and gate; clean on fresh engagements, detects seeded violations; analysis run status now persisted (`incomplete_budget` stored, not only reported); 1 MiB request-body cap returns 413 in the security regression | Running the checker against the long-lived local dev DB reports 2 violations (one test-seeded, one pre-hash legacy snapshot) — preserved and labeled in `docs/operations/pilot-qualification.md`, not repaired |
+| 2. Accurate historical provenance | Implemented, independently tested | Immutable `knowledge_transitions` (proposed -> approved -> revoked asserted in order), version rows with source refs, pre-0007 history explicitly labeled as a legacy baseline rather than reconstructed | Legacy rows cannot be made exact retroactively; the label is the accurate record |
+| 3. Reliable operational resource limits | Implemented, tested | Char-accurate hard retrieval budget; analysis observation/token caps persisted in run config + status; 1 MiB body limit (413); compose memory/CPU limits from Phase 4 | No per-principal rate limiting yet |
+| 4. Complete supervision and review | Implemented (build-verified) | Status endpoint returns claims (with revisions), runs, knowledge counts; WebUI review workbench (confirm/reject/inconclusive by claim ID) and knowledge supervision; consistency visible in WebUI API + TUI | Browser-driven UI tests still absent; verification is build + API-level |
+| 5. Measurable, independently verified behavior | Implemented, independently tested | `consistency_and_deployed_behavior` measures the deployed DB path (grounded interpretations per labeled case, stored status matches reported); reference evaluator kept separate per the P0 correction | Deployed behavior measured for the deterministic heuristic only |
+| Pilot qualification | Qualified (controlled pilot) | `docs/operations/pilot-qualification.md`: qualified configuration, evidence, explicit non-qualifying conditions, go/no-go boundaries | Not a production qualification |
+
+No new frameworks, memory systems, or infrastructure were introduced in
+this pass; the work is consistency, provenance, limits, supervision, and
+measurement on the existing architecture.

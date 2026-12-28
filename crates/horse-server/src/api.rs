@@ -5,7 +5,7 @@ use axum::{extract::{Path, Query, State}, http::HeaderMap, routing::{get, post},
 use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
-use crate::{auth as auth_mod, automation, error::{HorseError, Result}, knowledge, models::Role, policy, services};
+use crate::{auth as auth_mod, automation, consistency, error::{HorseError, Result}, knowledge, models::Role, policy, services};
 
 #[derive(Clone)]
 pub struct AppState { pub pool: PgPool, pub auth: auth_mod::AuthConfig }
@@ -38,6 +38,14 @@ fn require(role: Role, action: auth_mod::Action) -> Result<()> {
 #[derive(Deserialize)] pub struct ReportQuery { format: Option<String> }
 #[derive(Deserialize)] pub struct AutomationIn { profile_ref: Option<String> }
 
+async fn get_consistency(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
+    Ok(Json(consistency::check(&s.pool, Some(id)).await?))
+}
+async fn get_transitions(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let _ = auth(&s, &headers)?;
+    Ok(Json(serde_json::json!(knowledge::list_transitions(&s.pool, id).await?)))
+}
 async fn get_plan(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     let plan = automation::build_plan(&s.pool, id).await?;
@@ -73,7 +81,17 @@ async fn get_status(State(s): State<AppState>, Path(id): Path<Uuid>, headers: He
     let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     let n: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM observations WHERE engagement_id=$1").bind(id)
         .fetch_one(&s.pool).await.map_err(unavailable)?;
-    Ok(Json(serde_json::json!({"engagement_id": id, "observations": n.0})))
+    let claims: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
+        "SELECT c.id, c.status, r.req_code, c.revision FROM claims c JOIN requirements r ON r.id=c.requirement_id WHERE c.engagement_id=$1 ORDER BY c.created_at")
+        .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
+    let runs: Vec<(Uuid, String, String)> = sqlx::query_as("SELECT id, profile_ref, status FROM runs WHERE engagement_id=$1 ORDER BY created_at DESC LIMIT 10")
+        .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
+    let knowledge_counts: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT approval_status, COUNT(*) FROM knowledge_items WHERE engagement_id=$1 GROUP BY approval_status")
+        .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
+    Ok(Json(serde_json::json!({"engagement_id": id, "observations": n.0,
+        "claims": claims.into_iter().map(|(cid, st, req, rev)| serde_json::json!({"id": cid, "status": st, "requirement": req, "revision": rev})).collect::<Vec<_>>(),
+        "runs": runs, "knowledge_by_status": knowledge_counts})))
 }
 async fn add_requirement(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<RequirementIn>) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::AddRequirement)?; guard(&s, id, &a, r).await?;
@@ -238,12 +256,16 @@ pub fn router(pool: PgPool, auth_cfg: auth_mod::AuthConfig) -> Router {
         .route("/engagements/{id}/members", post(add_member))
         .route("/observations/{id}/artifact", get(get_artifact))
         .route("/observations/{id}/redacted", get(get_redacted))
+        // Reliable operational limits: layer applies to the routes above it.
+        .layer(axum::extract::DefaultBodyLimit::max(1_048_576))
         .route("/engagements/{id}/knowledge", post(propose_knowledge).get(list_knowledge))
         .route("/knowledge/{id}/approve", post(approve_knowledge))
         .route("/knowledge/{id}/revoke", post(revoke_knowledge))
         .route("/knowledge/{id}/correct", post(correct_knowledge))
         .route("/engagements/{id}/analysis", post(run_analysis).get(list_analysis))
         .route("/knowledge/{id}/versions", get(list_versions))
+        .route("/knowledge/{id}/transitions", get(get_transitions))
+        .route("/engagements/{id}/consistency", get(get_consistency))
         .route("/knowledge/{id}/interpretations", get(knowledge_interpretations))
         .route("/engagements/{id}/knowledge/all", get(list_all_knowledge))
         .with_state(AppState { pool, auth: auth_cfg })

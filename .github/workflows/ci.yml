@@ -63,6 +63,7 @@ jobs:
           grep -q "concurrent_lifecycle_consistency ... ok" /tmp/it.log
           grep -q "s3_real_server_integration ... ok" /tmp/it.log
           grep -q "knowledge_governance ... ok" /tmp/it.log
+          grep -q "consistency_and_deployed_behavior ... ok" /tmp/it.log
 
       - name: Offline evaluation framework (fixtures, reproducibility)
         run: |

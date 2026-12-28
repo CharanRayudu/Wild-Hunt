@@ -1,11 +1,12 @@
 import { useState } from "react";
-import { approveKnowledge, getAllKnowledge, getAnalysis, getClusters, getKnowledge, getKnowledgeInterpretations, getKnowledgeVersions, getPlan, getReport, getStatus, revokeKnowledge, runAutomation, runOfflineAnalysis, type Report } from "./horse";
+import { approveKnowledge, getAllKnowledge, getAnalysis, getClusters, getKnowledge, getKnowledgeInterpretations, getKnowledgeVersions, getPlan, getReport, getStatus, reviewClaim, revokeKnowledge, runAutomation, runOfflineAnalysis, type Report } from "./horse";
 
 // HORSE oversight WebUI (section 15/Table 19): engagement overview, scope ledger,
 // evidence browser, review workbench, status & audit, reports.
 export default function App() {
   const [engagementId, setEngagementId] = useState("");
   const [knowledgeId, setKnowledgeId] = useState("");
+  const [claimId, setClaimId] = useState("");
   const [report, setReport] = useState<Report | null>(null);
   const [status, setStatus] = useState<string>("");
   const [error, setError] = useState<string>("");
@@ -71,6 +72,22 @@ export default function App() {
             Linked interpretations
           </button>
         </div>
+      </section>
+      <section aria-label="Claim review workbench">
+        <h2>Review workbench</h2>
+        <p>Load status to see claims with revisions. Only an independent reviewer token can adjudicate.</p>
+        <label>Claim ID{" "}
+          <input value={claimId} onChange={(e) => setClaimId(e.target.value)} size={40} />
+        </label>{" "}
+        <button onClick={async () => { try { setStatus(JSON.stringify(await reviewClaim(claimId, "confirmed", "confirmed in WebUI review workbench"))); await load(); } catch (e) { setError(String(e)); } }}>
+          Confirm finding
+        </button>{" "}
+        <button onClick={async () => { try { setStatus(JSON.stringify(await reviewClaim(claimId, "rejected", "rejected in WebUI review workbench"))); await load(); } catch (e) { setError(String(e)); } }}>
+          Reject
+        </button>{" "}
+        <button onClick={async () => { try { setStatus(JSON.stringify(await reviewClaim(claimId, "inconclusive", "inconclusive in WebUI review workbench"))); await load(); } catch (e) { setError(String(e)); } }}>
+          Inconclusive
+        </button>
       </section>
       {error && <p role="alert" style={{ color: "crimson" }}>{error}</p>}
       {status && (<section><h2>Engagement status</h2><pre>{status}</pre></section>)}
