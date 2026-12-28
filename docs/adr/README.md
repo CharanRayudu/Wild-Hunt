@@ -70,7 +70,7 @@ Updated 2026-12-28 after the Phases 1–3 closure pass.
 | Backup and restoration | Implemented | Yes | `scripts/backup.*` + `scripts/restore.*`; drill restored 17/17 engagements into a separate DB, then dropped it | Scheduling/retention automation deferred |
 | OpenTelemetry observability | Partially implemented | Startup only | OTLP/HTTP exporter in `telemetry.rs`; server healthy with endpoint configured | No collector-side span assertion yet |
 | Deployment hardening | Implemented | Build only | Dockerfile builds as non-root `horse`; compose `read_only`, `cap_drop: ALL`, `no-new-privileges`, resource limits | Hardened compose profile not yet exercised in CI |
-| Mandatory CI acceptance | Implemented | Local equivalent | `.github/workflows/ci.yml` (PostgreSQL service, gate greps, WebUI build); local acceptance script passes | First GitHub-hosted run is the confirming evidence |
+| Mandatory CI acceptance | Implemented | Yes | GitHub Actions run 52348475879 on `main` passed: backend-acceptance (PostgreSQL service, all mandatory gates) + webui; note the repo's SHA-256 format requires the manual checkout step in `ci.yml` | Node 20 deprecation warning from setup-node action (informational) |
 | Transactional consistency / cancellation (carry-forward) | Implemented | Yes | Re-review supersede assertions; in-flight run terminated as `stopped` | Concurrent mid-run stop race still not load-simulated |
 
 Phase 5 (AI/memory evaluation) and Phase 6 (full supervision interfaces) remain
