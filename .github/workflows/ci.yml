@@ -42,13 +42,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.101.0
-      - name: Real MinIO (S3-compatible) fixture
+      - name: Real S3-compatible fixture (moto server; MinIO images are no longer published)
         run: |
-          docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER=horse -e MINIO_ROOT_PASSWORD=horse-pilot-only minio/minio:latest server /data
-          for i in $(seq 1 30); do curl -sf http://127.0.0.1:9000/minio/health/live && break || sleep 2; done
+          pip install "moto[server]"
+          nohup python -m moto.server -p5000 -H127.0.0.1 >/tmp/moto.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:5000/moto-api/ && break || sleep 2; done
       - name: Mandatory gates (unit + integration + security regression)
         env:
-          HORSE_S3_TEST_ENDPOINT: http://127.0.0.1:9000
+          HORSE_S3_TEST_ENDPOINT: http://127.0.0.1:5000
           HORSE_S3_TEST_ACCESS_KEY: horse
           HORSE_S3_TEST_SECRET_KEY: horse-pilot-only
         run: |
@@ -60,7 +61,7 @@ jobs:
           grep -q "s3_adapter_against_mock_s3 ... ok" /tmp/it.log
           grep -q "evidence_publication_gate ... ok" /tmp/it.log
           grep -q "concurrent_lifecycle_consistency ... ok" /tmp/it.log
-          grep -q "s3_real_minio_integration ... ok" /tmp/it.log
+          grep -q "s3_real_server_integration ... ok" /tmp/it.log
 
   webui:
     runs-on: ubuntu-latest

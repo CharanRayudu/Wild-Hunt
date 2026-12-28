@@ -294,11 +294,11 @@ async fn concurrent_lifecycle_consistency() {
 }
 
 #[tokio::test]
-async fn s3_real_minio_integration() {
+async fn s3_real_server_integration() {
     // Dedicated mandatory gate: run via scripts/run-minio-acceptance.* or CI's
     // MinIO step. Fails (never silently passes) when no endpoint is configured.
     let endpoint = std::env::var("HORSE_S3_TEST_ENDPOINT")
-        .expect("MANDATORY MINIO GATE: HORSE_S3_TEST_ENDPOINT must point at a real MinIO/S3 server");
+        .expect("MANDATORY S3 GATE: HORSE_S3_TEST_ENDPOINT must point at a real S3-compatible server");
     let access = std::env::var("HORSE_S3_TEST_ACCESS_KEY").unwrap_or_else(|_| "horse".into());
     let secret = std::env::var("HORSE_S3_TEST_SECRET_KEY").unwrap_or_else(|_| "horse-pilot-only".into());
     let bucket = format!("horse-it-{}", &Uuid::new_v4().simple().to_string()[..8]);
