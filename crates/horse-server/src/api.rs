@@ -85,6 +85,39 @@ async fn set_llm_selection(State(s): State<AppState>, headers: HeaderMap, Json(b
         "note": "selection recorded for experimental evaluation; deployed default unchanged"})))
 }
 
+async fn get_session(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?;
+    Ok(Json(serde_json::json!({"actor": a, "role": r.as_str(), "deployed_engine": "deterministic-offline"})))
+}
+async fn list_engagements(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?;
+    let rows: Vec<(Uuid, String, String, i32, String)> = if matches!(r, Role::SecurityArchitect | Role::Supervisor | Role::IndependentReviewer) {
+        sqlx::query_as("SELECT id, fixture_id, status, policy_revision, owner FROM engagements ORDER BY created_at DESC LIMIT 100")
+            .fetch_all(&s.pool).await.map_err(unavailable)?
+    } else {
+        sqlx::query_as("SELECT e.id, e.fixture_id, e.status, e.policy_revision, e.owner FROM engagements e JOIN engagement_members m ON m.engagement_id=e.id WHERE m.actor=$1 ORDER BY e.created_at DESC LIMIT 100")
+            .bind(&a).fetch_all(&s.pool).await.map_err(unavailable)?
+    };
+    Ok(Json(serde_json::json!(rows.into_iter().map(|(id, fx, st, rev, owner)| serde_json::json!({
+        "id": id, "fixture_id": fx, "status": st, "policy_revision": rev, "owner": owner })).collect::<Vec<_>>())))
+}
+async fn list_observations(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
+    let rows: Vec<(Uuid, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, source_id, digest, sanitization_status, summary FROM observations WHERE engagement_id=$1 ORDER BY created_at DESC LIMIT 200")
+        .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
+    Ok(Json(serde_json::json!(rows.into_iter().map(|(oid, src, d, st, sum)| serde_json::json!({
+        "id": oid, "source_id": src, "digest": d, "sanitization_status": st, "summary": sum })).collect::<Vec<_>>())))
+}
+async fn list_coverage(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
+    let rows: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT c.requirement_id, r.req_code, c.status, c.reason FROM coverage c JOIN requirements r ON r.id=c.requirement_id WHERE c.engagement_id=$1 ORDER BY r.req_code")
+        .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
+    Ok(Json(serde_json::json!(rows.into_iter().map(|(rid, code, st, why)| serde_json::json!({
+        "requirement_id": rid, "req_code": code, "status": st, "reason": why })).collect::<Vec<_>>())))
+}
+
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status":"ok","service":"horse","version":"0.1.0"}))
 }
@@ -267,6 +300,10 @@ pub fn router(pool: PgPool, auth_cfg: auth_mod::AuthConfig) -> Router {
         .route("/llm/providers", get(get_llm_providers))
         .route("/llm/selection", post(set_llm_selection))
         .route("/engagements", post(create_engagement))
+        .route("/session", get(get_session))
+        .route("/engagements/list", get(list_engagements))
+        .route("/engagements/{id}/observations", get(list_observations))
+        .route("/engagements/{id}/coverage-list", get(list_coverage))
         .route("/engagements/{id}/scope", post(set_scope).get(get_scope))
         .route("/engagements/{id}/status", get(get_status))
         .route("/engagements/{id}/requirements", post(add_requirement))
@@ -295,6 +332,13 @@ pub fn router(pool: PgPool, auth_cfg: auth_mod::AuthConfig) -> Router {
         .route("/engagements/{id}/consistency", get(get_consistency))
         .route("/knowledge/{id}/interpretations", get(knowledge_interpretations))
         .route("/engagements/{id}/knowledge/all", get(list_all_knowledge))
+        // Same-origin pilot deployment: serve the built WebUI when configured
+        // (HORSE_WEBUI_DIR). Unset in tests/dev, API 404 behavior unchanged.
+        .fallback_service({
+            let dir = std::env::var("HORSE_WEBUI_DIR").unwrap_or_else(|_| "webui-dist-absent".to_string());
+            tower_http::services::ServeDir::new(dir.clone())
+                .fallback(tower_http::services::ServeFile::new(format!("{dir}/index.html")))
+        })
         .with_state(AppState { pool, auth: auth_cfg, llm_selection: std::sync::Arc::new(tokio::sync::RwLock::new(
             match (std::env::var("HORSE_LLM_PROVIDER"), std::env::var("HORSE_LLM_MODEL")) {
                 (Ok(p), Ok(m)) if !p.is_empty() && !m.is_empty() => Some((p, m)), _ => None })) })
@@ -304,5 +348,9 @@ pub async fn serve(pool: PgPool, auth_cfg: auth_mod::AuthConfig, port: u16) -> R
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await
         .map_err(|e| HorseError::Unavailable(e.to_string()))?;
     tracing::info!("HORSE server on 0.0.0.0:{port}");
-    axum::serve(listener, router(pool, auth_cfg)).await.map_err(|e| HorseError::Unavailable(e.to_string()))
+    // The API answers at the root (CLI/TUI/clients) and under /api (the
+    // WebUI's same-origin base), so one deployment serves both.
+    let api = router(pool, auth_cfg);
+    let app = Router::new().merge(api.clone()).nest("/api", api);
+    axum::serve(listener, app).await.map_err(|e| HorseError::Unavailable(e.to_string()))
 }

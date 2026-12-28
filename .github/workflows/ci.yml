@@ -101,4 +101,11 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: webui/package-lock.json
-      - run: cd webui && npm ci && npm run build
+      - run: cd webui && npm ci && npm test && npm run build
+      - name: Browser supervision test (mocked API, headless Chromium)
+        run: |
+          cd webui
+          npx playwright-core install --with-deps chromium
+          (npx vite preview --port 4173 --host 127.0.0.1 &)
+          sleep 4
+          node browser-test.mjs http://localhost:4173
