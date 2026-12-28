@@ -6,6 +6,8 @@
 __pycache__/
 *.db
 /vault
+# Local-only documentation (never committed/pushed)
+/LOCAL_AUTOMATION_NOTES.md
 # Local-only inputs, not part of the HORSE product repo
 /skills/
 HORSE_Consolidated_Architecture_and_Engineering_Plan_v1.0.docx

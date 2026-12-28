@@ -38,6 +38,29 @@ export async function reviewClaim(claimId: string, decision: "confirmed" | "reje
   return r.json();
 }
 
+/** Coverage plan: only not_assessed requirements on included scope. */
+export async function getPlan(engagementId: string) {
+  const r = await fetch(`${API}/engagements/${engagementId}/plan`, { headers: headers("operator") });
+  if (!r.ok) throw new Error(`plan failed: ${r.status}`);
+  return r.json();
+}
+
+/** Run the approved suite end-to-end. Claims filed stay provisional. */
+export async function runAutomation(engagementId: string) {
+  const r = await fetch(`${API}/engagements/${engagementId}/automation/run`, {
+    method: "POST", headers: headers("supervisor"),
+    body: JSON.stringify({ profile_ref: "pilot-suite-1" }),
+  });
+  if (!r.ok) throw new Error(`automation run failed: ${r.status}`);
+  return r.json();
+}
+
+export async function getClusters(engagementId: string) {
+  const r = await fetch(`${API}/engagements/${engagementId}/clusters`, { headers: headers("operator") });
+  if (!r.ok) throw new Error(`clusters failed: ${r.status}`);
+  return r.json();
+}
+
 export async function stopEngagement(engagementId: string) {
   const r = await fetch(`${API}/engagements/${engagementId}/stop`, {
     method: "POST", headers: headers("supervisor"),

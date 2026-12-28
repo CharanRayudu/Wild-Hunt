@@ -1,6 +1,6 @@
 //! HORSE server — Rust/Tokio/Axum modular monolith (spec §11, Table 15).
 //! Usage: horse-server serve [--port 8000]   (DATABASE_URL must point at PostgreSQL)
-mod api; mod error; mod models; mod policy; mod services;
+mod api; mod automation; mod error; mod models; mod policy; mod services;
 
 use sqlx::postgres::PgPoolOptions;
 

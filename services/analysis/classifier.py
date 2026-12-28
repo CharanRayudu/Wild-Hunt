@@ -5,6 +5,10 @@ provisional claims out — over the same HTTP API as every other client.
 It has no execution or policy authority (ADR-003): it may POST /claims with
 status forced to `unreviewed` server-side, and can never review or set scope.
 Model failure must not affect the control plane.
+
+Automation here means triage within approved scope: cluster observations,
+file provisional claims for marker-bearing evidence, leave the rest
+inconclusive — never confirm a finding.
 """
 from __future__ import annotations
 
@@ -22,10 +26,23 @@ class ProvisionalClaim(BaseModel):
     model_version: str = "offline-classifier-0.1"
 
 
+def marker_category(summary: str) -> str | None:
+    text = (summary or "").lower()
+    return next((m for m in SUSPICIOUS_MARKERS if m in text), None)
+
+
+def cluster_observations(observations: list[dict]) -> dict[str, list[str]]:
+    """Group observations by (source, marker category) for reviewer triage."""
+    clusters: dict[str, list[str]] = {}
+    for obs in observations:
+        key = f"{obs['source_id']}::{marker_category(obs.get('summary', '')) or 'no-marker'}"
+        clusters.setdefault(key, []).append(obs["id"])
+    return clusters
+
+
 def classify(redacted_summary: str, requirement_id: str, observation_ids: list[str]) -> ProvisionalClaim | None:
     """Return a provisional interpretation with explicit uncertainty, or None."""
-    text = (redacted_summary or "").lower()
-    if not any(m in text for m in SUSPICIOUS_MARKERS):
+    if marker_category(redacted_summary) is None:
         return None  # no heuristic marker: inconclusive, NOT clean — no claim filed
     return ProvisionalClaim(
         requirement_id=requirement_id,

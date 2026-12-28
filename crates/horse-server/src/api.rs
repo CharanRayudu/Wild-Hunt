@@ -5,7 +5,7 @@ use axum::{extract::{Path, Query, State}, http::HeaderMap, routing::{get, post},
 use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
-use crate::{error::{HorseError, Result}, models::Role, policy, services};
+use crate::{automation, error::{HorseError, Result}, models::Role, policy, services};
 
 #[derive(Clone)]
 pub struct AppState { pub pool: PgPool }
@@ -25,6 +25,19 @@ fn unavailable(e: sqlx::Error) -> HorseError { HorseError::Unavailable(e.to_stri
 #[derive(Deserialize)] pub struct ReviewIn { decision: String, rationale: Option<String> }
 #[derive(Deserialize)] pub struct CoverageIn { requirement_id: Uuid, status: String, reason: Option<String>, scope_item: Option<String> }
 #[derive(Deserialize)] pub struct ReportQuery { format: Option<String> }
+#[derive(Deserialize)] pub struct AutomationIn { profile_ref: Option<String> }
+
+async fn get_plan(State(s): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<serde_json::Value>> {
+    let plan = automation::build_plan(&s.pool, id).await?;
+    Ok(Json(serde_json::json!({"engagement_id": id, "steps": plan})))
+}
+async fn run_automation(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<AutomationIn>) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&headers);
+    Ok(Json(automation::run_automation(&s.pool, &a, r, id, b.profile_ref.as_deref().unwrap_or("pilot-suite-1")).await?))
+}
+async fn get_clusters(State(s): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<serde_json::Value>> {
+    Ok(Json(automation::cluster_observations(&s.pool, id).await?))
+}
 
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status":"ok","service":"horse","version":"0.1.0"}))
@@ -103,6 +116,9 @@ pub fn router(pool: PgPool) -> Router {
         .route("/engagements/{id}/coverage", post(set_coverage))
         .route("/reports/{id}", get(get_report))
         .route("/engagements/{id}/stop", post(stop_engagement))
+        .route("/engagements/{id}/plan", get(get_plan))
+        .route("/engagements/{id}/automation/run", post(run_automation))
+        .route("/engagements/{id}/clusters", get(get_clusters))
         .route("/audit", get(get_audit))
         .with_state(AppState { pool })
 }

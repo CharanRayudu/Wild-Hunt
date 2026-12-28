@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { getReport, getStatus, type Report } from "./horse";
+import { getClusters, getPlan, getReport, getStatus, runAutomation, type Report } from "./horse";
 
 // HORSE oversight WebUI (§15/Table 19): engagement overview, scope ledger,
 // evidence browser, review workbench, status & audit, reports.
@@ -28,7 +28,16 @@ export default function App() {
         Engagement ID{" "}
         <input value={engagementId} onChange={(e) => setEngagementId(e.target.value)} size={40} />
       </label>{" "}
-      <button onClick={load}>Load status &amp; report</button>
+      <button onClick={load}>Load status &amp; report</button>{" "}
+      <button onClick={async () => { try { setStatus(JSON.stringify(await getPlan(engagementId))); } catch (e) { setError(String(e)); } }}>
+        Coverage plan
+      </button>{" "}
+      <button onClick={async () => { try { setStatus(JSON.stringify(await runAutomation(engagementId))); await load(); } catch (e) { setError(String(e)); } }}>
+        Run approved suite
+      </button>{" "}
+      <button onClick={async () => { try { setStatus(JSON.stringify(await getClusters(engagementId))); } catch (e) { setError(String(e)); } }}>
+        Evidence clusters
+      </button>
       {error && <p role="alert" style={{ color: "crimson" }}>{error}</p>}
       {status && (<section><h2>Engagement status</h2><pre>{status}</pre></section>)}
       {report && (
