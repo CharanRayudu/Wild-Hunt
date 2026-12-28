@@ -139,8 +139,9 @@ pub async fn review_claim(pool: &PgPool, actor: &str, role: Role, claim_id: Uuid
 pub async fn build_report(pool: &PgPool, engagement_id: Uuid) -> Result<serde_json::Value> {
     // Latest review per claim only (review-revision consistency): a stale
     // confirmed review must not vouch for a claim whose revision has moved on.
-    let findings: Vec<(Uuid, Uuid, Vec<Uuid>, String, serde_json::Value, i32)> = sqlx::query_as(
-        "SELECT c.id, c.requirement_id, c.observation_ids, r.reviewer_id, r.evidence_snapshot, r.claim_revision FROM claims c \
+    let findings: Vec<(Uuid, Uuid, String, Vec<Uuid>, String, serde_json::Value, i32)> = sqlx::query_as(
+        "SELECT c.id, c.requirement_id, req.req_code, c.observation_ids, r.reviewer_id, r.evidence_snapshot, r.claim_revision FROM claims c \
+         JOIN requirements req ON req.id=c.requirement_id \
          JOIN LATERAL (SELECT * FROM reviews WHERE claim_id=c.id ORDER BY claim_revision DESC, created_at DESC LIMIT 1) r ON TRUE \
          WHERE c.engagement_id=$1 AND c.status='confirmed' AND r.decision='confirmed'")
         .bind(engagement_id).fetch_all(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
@@ -148,7 +149,7 @@ pub async fn build_report(pool: &PgPool, engagement_id: Uuid) -> Result<serde_js
     // digests AND the stored vault bytes for every evidence observation.
     let mut confirmed = Vec::new();
     let mut withheld: Vec<serde_json::Value> = Vec::new();
-    for (cid, rid, obs, reviewer, snapshot, rev) in &findings {
+    for (cid, rid, req_code, obs, reviewer, snapshot, rev) in &findings {
         let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, digest FROM observations WHERE id = ANY($1) AND engagement_id=$2")
             .bind(obs).bind(engagement_id).fetch_all(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
         let db: std::collections::HashMap<Uuid, String> = rows.into_iter().collect();
@@ -156,7 +157,7 @@ pub async fn build_report(pool: &PgPool, engagement_id: Uuid) -> Result<serde_js
         for oid in obs { match db.get(oid) { Some(d) if vault::retrieve(engagement_id, d).await.is_ok() => {}, _ => vault_ok = false } }
         let traceable = vault_ok && verify_snapshot_revision(snapshot, obs, &db, Some(*rev));
         let finding = serde_json::json!({
-            "claim_id": cid, "requirement_id": rid, "evidence": obs, "reviewer": reviewer,
+            "claim_id": cid, "requirement_id": rid, "req_code": req_code, "evidence": obs, "reviewer": reviewer,
             "traceable": traceable, "snapshot_hash": snapshot["snapshot_hash"] });
         // Publication requirement (Phase 4.1 P0): a finding whose evidence
         // does not verify is WITHHELD from publication (and from SARIF, which

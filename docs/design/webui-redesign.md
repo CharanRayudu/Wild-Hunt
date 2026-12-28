@@ -1,47 +1,50 @@
-# WebUI Product Redesign — IA, API Gaps, Component Structure
+# WebUI Product Redesign & Quality Closure — IA, API Contracts, Limitations
 
 ## Information architecture
-Shell (collapsible sidebar + topbar) with routes:
-`/login`, `/` Overview, `/engagements`, `/scope`, `/findings`,
-`/evidence`, `/review`, `/knowledge`, `/reports`, `/audit`, `/settings`.
-Engagement context is selected from authorized records (never typed
-UUIDs in normal flow) and shared across pages. Raw JSON exists only in
-detail/debug views.
+Shell (collapsible sidebar + topbar) with dedicated route modules under `webui/src/pages/`:
+- `/login` (`LoginPage.tsx`)
+- `/` Overview (`OverviewPage.tsx`)
+- `/engagements` (`EngagementsPage.tsx`)
+- `/scope` (`ScopePage.tsx`)
+- `/findings` (`FindingsPage.tsx`)
+- `/evidence` (`EvidencePage.tsx`)
+- `/review` (`ReviewPage.tsx`)
+- `/knowledge` (`KnowledgePage.tsx`)
+- `/reports` (`ReportsPage.tsx`)
+- `/audit` (`AuditPage.tsx`)
+- `/settings` (`SettingsPage.tsx`)
 
-## API gaps identified before implementation (all closed under existing
-server-side authorization; no backend redesign)
-| Gap | Why the UI needs it | Added endpoint |
-|---|---|---|
-| No engagement list | Home/engagement pages cannot discover authorized records | `GET /engagements` (member/oversight filtered) |
-| No session identity | Topbar must show who is authenticated | `GET /session` (actor + role from server credential) |
-| No evidence list per engagement | Evidence page only had counts | `GET /engagements/{id}/observations` (metadata only) |
-| No coverage list | Scope page needs requirement-level status | `GET /engagements/{id}/coverage` (joined to req codes) |
+Engagement context is selected from authorized records (scoped to `sessionStorage` and cleared whenever principal identity changes or on logout). Raw JSON exists only in collapsible debug views.
 
-Existing endpoints reused as-is: status (claims/runs/knowledge counts),
-scope, reports (+SARIF), artifact/redacted, review, knowledge lifecycle,
-analysis, consistency, audit (oversight), LLM providers/selection, health.
+## API contracts (all enforced under existing server-side authorization)
+| Endpoint | Purpose & Closure Guarantees |
+|---|---|
+| `GET /session` | Authenticated actor + role + deployed engine |
+| `GET /engagements/list?limit=&offset=` | Paginated authorized engagements returning `{ items, total, limit, offset, has_more, truncated }` |
+| `GET /engagements/{id}/observations?limit=&offset=` | Paginated observation metadata with explicit `total` and `truncated` indicators |
+| `GET /observations/{id}/redacted?engagement_id=` | Verified vault integrity status (`integrity_verified`), artifact ref, digest, disposition, associated claims |
+| `GET /engagements/{id}/scope` | Structured scope objects including `policy_revision` and `expires_at` |
+| `GET /engagements/{id}/coverage-list` | Coverage records joined to `req_code` |
+| `GET /engagements/{id}/status` | Claims enriched with `observation_ids`, `uncertainty`, `alternative_explanation`, `source`, `model_version` |
+| `GET /claims/{id}/reviews` | Immutable review history (redacted for non-export roles, engagement-guarded) |
+| `GET /audit?limit=&offset=` | Oversight-only paginated audit events with explicit `total` and `truncated` metadata |
+| `GET /reports/{id}` | Report findings include human-readable `req_code` alongside `requirement_id`; SARIF downloaded via authenticated fetch |
 
-## Connectivity strategy (the `Failed to fetch` root cause)
-The old client called an absolute cross-origin URL with no proxy and no
-CORS, and embedded the API base at build time. Fixed by:
-- Dev/preview: Vite proxy `/api -> http://127.0.0.1:8000`.
-- Pilot: same-origin deployment — the Axum server serves the built WebUI
-  (`HORSE_WEBUI_DIR`) alongside the API.
-- Session: user pastes their issued token at login; it is kept in
-  `sessionStorage`, sent as `Authorization: Bearer`, and never baked
-  into the build. Server authorization remains the only authority.
+## Quality & integrity closure (Findings 01–06)
+1. **Overview reporting integrity (Finding 01 — P0):** `MetricCard` + `stateFromQuery` distinguish `no_engagement`, `loading`, `denied`, `offline`, `error`, and `ready`. Every non-ready state renders `—` with an explicit status caption; `0` renders only when the backend returns verified zero records.
+2. **Evidence-centered review workbench (Finding 02 — P1):** Two-pane workspace (review queue + selected claim detail) showing supporting observations with live vault-integrity verification, immutable review history, per-claim rationale state (never shared across claims, never auto-filled with placeholder text, minimum 8-char human rationale validation), and role-aware controls (`independent_reviewer` only, server-enforced).
+3. **Session lifecycle (Finding 03 — P1):** Login distinguishes backend unavailability (`offline`) from credential rejection (`401`/`403`) and `5xx` server errors; `/session` invalidation or unauthenticated API errors trigger centralized logout with notice; switching identities clears stale engagement selection and query cache.
+4. **Pagination & completeness (Finding 04 — P1):** `PaginationBar` displays exact `start–end` of `total` and warns explicitly whenever additional records exist beyond the bounded page size.
+5. **Structured model selection (Finding 05 — P2):** `SettingsPage` stores `{ provider, model }` as structured values selected by option index (never `split(":")`), preserving model IDs with colons (e.g., `llama3.1:8b-instruct:q4_K_M`) verbatim.
+6. **Modular organization (Finding 06 — P2):** Replaced monolithic `pages.tsx` with one module per route plus shared `PageHeader`, `PaginationBar`, `MetricCard`, `permissions.ts`, and `status.ts`.
 
-## Component structure
-`src/lib` (typed API client, auth context, query keys), `src/components/ui`
-(shadcn-style Button/Card/Badge/Input/Table primitives on Tailwind),
-`src/components` (state views, badges, detail panels), `src/pages`
-(one file per route). TanStack Query for server state, TanStack Table
-for record lists, React Router, Lucide icons, Inter + JetBrains Mono.
+## Test suites (clearly distinguished)
+- **Unit & component (`npm test` / Vitest):** 12 tests covering Overview integrity states, Login offline vs denied, identity-change engagement clearing, Review rationale validation & per-claim isolation & role gating, Settings colon model preservation, and PaginationBar truncation vs completeness.
+- **Mocked-API browser (`browser-test.mjs`):** Headless Chromium/Edge smoke test against Vite preview with mocked `/api/*` routes. Runs in CI (`webui-mock-acceptance`).
+- **Live-backend browser (`browser-live-test.mjs`):** Headless Chromium/Edge acceptance test against a real `horse-server` + fresh PostgreSQL serving the built WebUI same-origin with isolated per-run fixtures. Runs in CI (`webui-live-acceptance`) and uploads desktop & tablet screenshots.
 
-## Known limitations (honest)
-- Component system follows shadcn/ui conventions implemented locally in
-  this repo (Radix-based upstream code generation was not vendored).
-- Browser tests: mocked-fixture suite retained and updated; a live
-  backend browser suite covers login/review with a real token.
-  Playwright browser download is not yet part of CI (Edge channel is
-  used locally); CI runs unit/component tests + build + backend gates.
+## Remaining limitations (explicit)
+- **Browser-held bearer credential (pilot boundary):** The WebUI currently stores the principal's bearer token in `sessionStorage` and sends `Authorization: Bearer`. That is acceptable for a controlled pilot on trusted operator workstations, but enterprise deployment requires an IdP-backed server-managed session using `HttpOnly`, `Secure`, `SameSite=Strict` cookies with server-side revocation and idle/absolute expiry (so JavaScript cannot read the credential).
+- **Local shadcn-style primitives:** UI primitives follow shadcn/ui conventions implemented locally on Tailwind CSS rather than vendoring Radix UI code-generated components for dialogs/selects.
+- **Server-side filtering/sorting:** `DataTable` search filters the currently loaded page; global cross-page search across hundreds of engagements or observations would require backend query parameters in a future iteration.
+- **Knowledge & scope creation UI:** Governance approval/revocation and independent claim review are interactive in the WebUI; creating new engagements, scope policies, and knowledge proposals remains API/CLI-driven by design in the pilot.

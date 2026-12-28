@@ -37,7 +37,14 @@ fn require(role: Role, action: auth_mod::Action) -> Result<()> {
 #[derive(Deserialize)] pub struct ReviewIn { decision: String, rationale: Option<String> }
 #[derive(Deserialize)] pub struct CoverageIn { requirement_id: Uuid, status: String, reason: Option<String>, scope_item: Option<String> }
 #[derive(Deserialize)] pub struct ReportQuery { format: Option<String> }
+#[derive(Deserialize)] pub struct PageQuery { limit: Option<i64>, offset: Option<i64> }
 #[derive(Deserialize)] pub struct AutomationIn { profile_ref: Option<String> }
+
+fn clamp_page(q: &PageQuery, default_limit: i64, max_limit: i64) -> (i64, i64) {
+    let limit = q.limit.unwrap_or(default_limit).clamp(1, max_limit);
+    let offset = q.offset.unwrap_or(0).max(0);
+    (limit, offset)
+}
 
 async fn get_consistency(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
@@ -89,25 +96,47 @@ async fn get_session(State(s): State<AppState>, headers: HeaderMap) -> Result<Js
     let (a, r) = auth(&s, &headers)?;
     Ok(Json(serde_json::json!({"actor": a, "role": r.as_str(), "deployed_engine": "deterministic-offline"})))
 }
-async fn list_engagements(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+async fn list_engagements(State(s): State<AppState>, Query(q): Query<PageQuery>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?;
-    let rows: Vec<(Uuid, String, String, i32, String)> = if matches!(r, Role::SecurityArchitect | Role::Supervisor | Role::IndependentReviewer) {
-        sqlx::query_as("SELECT id, fixture_id, status, policy_revision, owner FROM engagements ORDER BY created_at DESC LIMIT 100")
-            .fetch_all(&s.pool).await.map_err(unavailable)?
+    let (limit, offset) = clamp_page(&q, 50, 100);
+    let oversight = matches!(r, Role::SecurityArchitect | Role::Supervisor | Role::IndependentReviewer);
+    let total: (i64,) = if oversight {
+        sqlx::query_as("SELECT COUNT(*) FROM engagements").fetch_one(&s.pool).await.map_err(unavailable)?
     } else {
-        sqlx::query_as("SELECT e.id, e.fixture_id, e.status, e.policy_revision, e.owner FROM engagements e JOIN engagement_members m ON m.engagement_id=e.id WHERE m.actor=$1 ORDER BY e.created_at DESC LIMIT 100")
-            .bind(&a).fetch_all(&s.pool).await.map_err(unavailable)?
+        sqlx::query_as("SELECT COUNT(*) FROM engagements e JOIN engagement_members m ON m.engagement_id=e.id WHERE m.actor=$1")
+            .bind(&a).fetch_one(&s.pool).await.map_err(unavailable)?
     };
-    Ok(Json(serde_json::json!(rows.into_iter().map(|(id, fx, st, rev, owner)| serde_json::json!({
-        "id": id, "fixture_id": fx, "status": st, "policy_revision": rev, "owner": owner })).collect::<Vec<_>>())))
+    let rows: Vec<(Uuid, String, String, i32, String)> = if oversight {
+        sqlx::query_as("SELECT id, fixture_id, status, policy_revision, owner FROM engagements ORDER BY created_at DESC LIMIT $1 OFFSET $2")
+            .bind(limit).bind(offset).fetch_all(&s.pool).await.map_err(unavailable)?
+    } else {
+        sqlx::query_as("SELECT e.id, e.fixture_id, e.status, e.policy_revision, e.owner FROM engagements e JOIN engagement_members m ON m.engagement_id=e.id WHERE m.actor=$1 ORDER BY e.created_at DESC LIMIT $2 OFFSET $3")
+            .bind(&a).bind(limit).bind(offset).fetch_all(&s.pool).await.map_err(unavailable)?
+    };
+    let items: Vec<serde_json::Value> = rows.into_iter().map(|(id, fx, st, rev, owner)| serde_json::json!({
+        "id": id, "fixture_id": fx, "status": st, "policy_revision": rev, "owner": owner })).collect();
+    let count = items.len() as i64;
+    Ok(Json(serde_json::json!({
+        "items": items, "total": total.0, "limit": limit, "offset": offset,
+        "has_more": offset + count < total.0, "truncated": count < total.0
+    })))
 }
-async fn list_observations(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+async fn list_observations(State(s): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<PageQuery>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
-    let rows: Vec<(Uuid, String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, source_id, digest, sanitization_status, summary FROM observations WHERE engagement_id=$1 ORDER BY created_at DESC LIMIT 200")
-        .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
-    Ok(Json(serde_json::json!(rows.into_iter().map(|(oid, src, d, st, sum)| serde_json::json!({
-        "id": oid, "source_id": src, "digest": d, "sanitization_status": st, "summary": sum })).collect::<Vec<_>>())))
+    let (limit, offset) = clamp_page(&q, 50, 200);
+    let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM observations WHERE engagement_id=$1")
+        .bind(id).fetch_one(&s.pool).await.map_err(unavailable)?;
+    let rows: Vec<(Uuid, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT id, source_id, digest, sanitization_status, summary, fixture_revision, suite_version, artifact_ref, created_at FROM observations WHERE engagement_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3")
+        .bind(id).bind(limit).bind(offset).fetch_all(&s.pool).await.map_err(unavailable)?;
+    let items: Vec<serde_json::Value> = rows.into_iter().map(|(oid, src, d, st, sum, fref, sver, aref, at)| serde_json::json!({
+        "id": oid, "source_id": src, "digest": d, "sanitization_status": st, "summary": sum,
+        "fixture_revision": fref, "suite_version": sver, "artifact_ref": aref, "created_at": at })).collect();
+    let count = items.len() as i64;
+    Ok(Json(serde_json::json!({
+        "items": items, "total": total.0, "limit": limit, "offset": offset,
+        "has_more": offset + count < total.0, "truncated": count < total.0
+    })))
 }
 async fn list_coverage(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
@@ -131,16 +160,19 @@ async fn set_scope(State(s): State<AppState>, Path(id): Path<Uuid>, headers: Hea
 }
 async fn get_scope(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
-    let rows: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as("SELECT id,name,disposition,reason FROM scope_items WHERE engagement_id=$1")
+    let rows: Vec<(Uuid, String, String, Option<String>, i32, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+        "SELECT id,name,disposition,reason,policy_revision,expires_at FROM scope_items WHERE engagement_id=$1 ORDER BY policy_revision DESC, name")
         .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
-    Ok(Json(serde_json::json!({"engagement_id": id, "items": rows})))
+    let items: Vec<serde_json::Value> = rows.into_iter().map(|(sid, name, disp, reason, rev, exp)| serde_json::json!({
+        "id": sid, "name": name, "disposition": disp, "reason": reason, "policy_revision": rev, "expires_at": exp })).collect();
+    Ok(Json(serde_json::json!({"engagement_id": id, "items": items})))
 }
 async fn get_status(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     let n: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM observations WHERE engagement_id=$1").bind(id)
         .fetch_one(&s.pool).await.map_err(unavailable)?;
-    let claims: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
-        "SELECT c.id, c.status, r.req_code, c.revision FROM claims c JOIN requirements r ON r.id=c.requirement_id WHERE c.engagement_id=$1 ORDER BY c.created_at")
+    let claims: Vec<(Uuid, String, String, i32, Uuid, Vec<Uuid>, Option<String>, Option<String>, Option<String>, Option<String>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT c.id, c.status, r.req_code, c.revision, c.requirement_id, c.observation_ids, c.uncertainty, c.alternative_explanation, c.source, c.model_version, c.created_at FROM claims c JOIN requirements r ON r.id=c.requirement_id WHERE c.engagement_id=$1 ORDER BY c.created_at")
         .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
     let runs: Vec<(Uuid, String, String)> = sqlx::query_as("SELECT id, profile_ref, status FROM runs WHERE engagement_id=$1 ORDER BY created_at DESC LIMIT 10")
         .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
@@ -148,7 +180,10 @@ async fn get_status(State(s): State<AppState>, Path(id): Path<Uuid>, headers: He
         "SELECT approval_status, COUNT(*) FROM knowledge_items WHERE engagement_id=$1 GROUP BY approval_status")
         .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
     Ok(Json(serde_json::json!({"engagement_id": id, "observations": n.0,
-        "claims": claims.into_iter().map(|(cid, st, req, rev)| serde_json::json!({"id": cid, "status": st, "requirement": req, "revision": rev})).collect::<Vec<_>>(),
+        "claims": claims.into_iter().map(|(cid, st, req, rev, rid, oids, unc, alt, src, mver, at)| serde_json::json!({
+            "id": cid, "status": st, "requirement": req, "revision": rev, "requirement_id": rid,
+            "observation_ids": oids, "uncertainty": unc, "alternative_explanation": alt,
+            "source": src, "model_version": mver, "created_at": at })).collect::<Vec<_>>(),
         "runs": runs, "knowledge_by_status": knowledge_counts})))
 }
 async fn add_requirement(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<RequirementIn>) -> Result<Json<serde_json::Value>> {
@@ -178,6 +213,27 @@ async fn review_claim(State(s): State<AppState>, Path(id): Path<Uuid>, headers: 
     let (eng_id,) = eng.ok_or_else(|| HorseError::NotFound("unknown claim".into()))?;
     require(r, auth_mod::Action::ReviewClaim)?; guard(&s, eng_id, &a, r).await?;
     Ok(Json(services::review_claim(&s.pool, &a, r, id, &b.decision, b.rationale.as_deref()).await?))
+}
+async fn list_claim_reviews(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?;
+    let eng: Option<(Uuid,)> = sqlx::query_as("SELECT engagement_id FROM claims WHERE id=$1").bind(id)
+        .fetch_optional(&s.pool).await.map_err(unavailable)?;
+    let (eng_id,) = eng.ok_or_else(|| HorseError::NotFound("unknown claim".into()))?;
+    guard(&s, eng_id, &a, r).await?;
+    let rows: Vec<(Uuid, String, String, Option<String>, i32, Option<serde_json::Value>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT id, reviewer_id, decision, rationale, claim_revision, evidence_snapshot, created_at FROM reviews WHERE claim_id=$1 ORDER BY claim_revision DESC, created_at DESC")
+        .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
+    let full = auth_mod::permitted(r, auth_mod::Action::ExportSarif);
+    let reviews: Vec<serde_json::Value> = rows.into_iter().map(|(rid, reviewer, dec, rat, rev, snap, at)| {
+        let snap_hash = snap.and_then(|v| v["snapshot_hash"].as_str().map(str::to_string));
+        serde_json::json!({
+            "id": rid, "reviewer_id": if full { reviewer } else { "[redacted]".into() },
+            "decision": dec, "rationale": rat, "claim_revision": rev,
+            "snapshot_hash": if full { snap_hash } else { Some("[redacted]".into()) },
+            "created_at": at
+        })
+    }).collect();
+    Ok(Json(serde_json::json!({"claim_id": id, "reviews": reviews})))
 }
 async fn set_coverage(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<CoverageIn>) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::SetCoverage)?; guard(&s, id, &a, r).await?;
@@ -277,21 +333,46 @@ async fn get_artifact(State(s): State<AppState>, Path(oid): Path<Uuid>, Query(q)
 async fn get_redacted(State(s): State<AppState>, Path(oid): Path<Uuid>, Query(q): Query<ArtifactQuery>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?;
     guard(&s, q.engagement_id, &a, r).await?;
-    let row: Option<(String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT source_id, digest, summary, sanitization_status FROM observations WHERE id=$1 AND engagement_id=$2")
+    let row: Option<(String, String, Option<String>, String, Option<String>, Option<String>, Option<String>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT source_id, digest, summary, sanitization_status, artifact_ref, fixture_revision, suite_version, created_at FROM observations WHERE id=$1 AND engagement_id=$2")
         .bind(oid).bind(q.engagement_id).fetch_optional(&s.pool).await.map_err(unavailable)?;
-    let (source, digest, summary, status) = row.ok_or_else(|| HorseError::NotFound("observation not in this engagement".into()))?;
-    Ok(Json(serde_json::json!({"id": oid, "source_id": source, "digest": digest, "summary": summary,
-                                "sanitization_status": status, "content": "[redacted]"})))
+    let (source, digest, summary, status, aref, fref, sver, at) = row.ok_or_else(|| HorseError::NotFound("observation not in this engagement".into()))?;
+    let integrity_verified = crate::vault::retrieve(q.engagement_id, &digest).await.is_ok();
+    let disp: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT disposition, reason FROM evidence_dispositions WHERE observation_id=$1")
+        .bind(oid).fetch_optional(&s.pool).await.map_err(unavailable)?;
+    let claims: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
+        "SELECT c.id, c.status, r.req_code, c.revision FROM claims c JOIN requirements r ON r.id=c.requirement_id WHERE c.engagement_id=$1 AND c.observation_ids @> ARRAY[$2] ORDER BY c.created_at DESC")
+        .bind(q.engagement_id).bind(oid).fetch_all(&s.pool).await.map_err(unavailable)?;
+    Ok(Json(serde_json::json!({
+        "id": oid, "source_id": source, "digest": digest, "summary": summary,
+        "sanitization_status": status, "artifact_ref": aref, "fixture_revision": fref,
+        "suite_version": sver, "created_at": at, "content": "[redacted]",
+        "integrity_status": if integrity_verified { "verified" } else { "failed_or_missing" },
+        "integrity_verified": integrity_verified,
+        "evidence_disposition": disp.as_ref().map(|d| d.0.as_str()).unwrap_or("available"),
+        "disposition_reason": disp.and_then(|d| d.1),
+        "associated_claims": claims.into_iter().map(|(cid, st, req, rev)| serde_json::json!({
+            "id": cid, "status": st, "requirement": req, "revision": rev })).collect::<Vec<_>>()
+    })))
 }
-async fn get_audit(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+async fn get_audit(State(s): State<AppState>, Query(q): Query<PageQuery>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (_a, r) = auth(&s, &headers)?;
     if !matches!(r, Role::SecurityArchitect | Role::Supervisor) {
         return Err(HorseError::Denied("audit requires security_architect/supervisor".into()));
     }
-    let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as("SELECT actor,operation,object_id,outcome FROM audit_events ORDER BY created_at DESC LIMIT 100")
-        .fetch_all(&s.pool).await.map_err(unavailable)?;
-    Ok(Json(serde_json::json!(rows)))
+    let (limit, offset) = clamp_page(&q, 50, 100);
+    let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_events").fetch_one(&s.pool).await.map_err(unavailable)?;
+    let rows: Vec<(Uuid, String, Option<String>, String, Option<String>, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT id,actor,role,operation,object_id,outcome,created_at FROM audit_events ORDER BY created_at DESC LIMIT $1 OFFSET $2")
+        .bind(limit).bind(offset).fetch_all(&s.pool).await.map_err(unavailable)?;
+    let items: Vec<serde_json::Value> = rows.into_iter().map(|(id, actor, role, op, obj, out, at)| serde_json::json!({
+        "id": id, "actor": actor, "role": role, "operation": op, "object_id": obj, "outcome": out, "created_at": at })).collect();
+    let count = items.len() as i64;
+    Ok(Json(serde_json::json!({
+        "items": items, "total": total.0, "limit": limit, "offset": offset,
+        "has_more": offset + count < total.0, "truncated": count < total.0
+    })))
 }
 
 pub fn router(pool: PgPool, auth_cfg: auth_mod::AuthConfig) -> Router {
@@ -309,7 +390,7 @@ pub fn router(pool: PgPool, auth_cfg: auth_mod::AuthConfig) -> Router {
         .route("/engagements/{id}/requirements", post(add_requirement))
         .route("/observations", post(intake_observation))
         .route("/claims", post(submit_claim))
-        .route("/claims/{id}/reviews", post(review_claim))
+        .route("/claims/{id}/reviews", post(review_claim).get(list_claim_reviews))
         .route("/engagements/{id}/coverage", post(set_coverage))
         .route("/reports/{id}", get(get_report))
         .route("/engagements/{id}/stop", post(stop_engagement))

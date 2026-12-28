@@ -33,12 +33,10 @@ jobs:
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
           git fetch --depth 20 origin "$REF"
           git checkout -B work FETCH_HEAD
-          # Commit-specific (Phase 4.1): on push, the checkout must be exactly
-          # the triggering commit; anything else fails the job.
           if [ "${{ github.event_name }}" = "push" ] && [ "$(git rev-parse HEAD)" != "${{ github.sha }}" ]; then
             echo "checkout commit mismatch: $(git rev-parse HEAD) != ${{ github.sha }}" >&2; exit 1
           fi
-          echo "checked out $(git rev-parse HEAD)" 
+          echo "checked out $(git rev-parse HEAD)"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.101.0
@@ -54,7 +52,6 @@ jobs:
           HORSE_S3_TEST_SECRET_KEY: horse-pilot-only
         run: |
           cargo test --locked --workspace
-          # A mandatory gate that did not run is a failure, never a pass.
           cargo test --locked -p horse-server --test integration_phases -- --nocapture 2>&1 | tee /tmp/it.log
           grep -q "phases_1_to_3_integration ... ok" /tmp/it.log
           grep -q "security_controls_regression ... ok" /tmp/it.log
@@ -64,7 +61,6 @@ jobs:
           grep -q "s3_real_server_integration ... ok" /tmp/it.log
           grep -q "knowledge_governance ... ok" /tmp/it.log
           grep -q "consistency_and_deployed_behavior ... ok" /tmp/it.log
-
       - name: Offline evaluation framework (fixtures, reproducibility)
         run: |
           pip install pytest
@@ -76,11 +72,9 @@ jobs:
           name: evaluation-results-${{ github.sha }}
           path: evaluation/results/*.json
 
-  webui:
+  webui-mock-acceptance:
     runs-on: ubuntu-latest
     steps:
-      # This repo uses SHA-256 object format: actions/checkout initializes a
-      # SHA-1 repo and cannot fetch it, so check out manually with sha256.
       - name: Checkout (SHA-256 repo)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -90,22 +84,79 @@ jobs:
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
           git fetch --depth 20 origin "$REF"
           git checkout -B work FETCH_HEAD
-          # Commit-specific (Phase 4.1): on push, the checkout must be exactly
-          # the triggering commit; anything else fails the job.
           if [ "${{ github.event_name }}" = "push" ] && [ "$(git rev-parse HEAD)" != "${{ github.sha }}" ]; then
             echo "checkout commit mismatch: $(git rev-parse HEAD) != ${{ github.sha }}" >&2; exit 1
           fi
-          echo "checked out $(git rev-parse HEAD)" 
+          echo "checked out $(git rev-parse HEAD)"
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: webui/package-lock.json
-      - run: cd webui && npm ci && npm test && npm run build
-      - name: Browser supervision test (mocked API, headless Chromium)
+      - name: Component tests (Vitest) and production build
+        run: cd webui && npm ci && npm test && npm run build
+      - name: Mocked-API browser smoke test (headless Chromium)
         run: |
           cd webui
           npx playwright-core install --with-deps chromium
           (npx vite preview --port 4173 --host 127.0.0.1 &)
-          sleep 4
-          node browser-test.mjs http://localhost:4173
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:4173/ >/dev/null && break || sleep 1; done
+          node browser-test.mjs http://127.0.0.1:4173
+
+  webui-live-acceptance:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: horse_live
+          POSTGRES_USER: horse
+          POSTGRES_PASSWORD: horse-ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U horse" --health-interval 5s
+          --health-timeout 3s --health-retries 10
+    steps:
+      - name: Checkout (SHA-256 repo)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          git init --object-format=sha256 -b work .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth 20 origin "$REF"
+          git checkout -B work FETCH_HEAD
+          if [ "${{ github.event_name }}" = "push" ] && [ "$(git rev-parse HEAD)" != "${{ github.sha }}" ]; then
+            echo "checkout commit mismatch: $(git rev-parse HEAD) != ${{ github.sha }}" >&2; exit 1
+          fi
+          echo "checked out $(git rev-parse HEAD)"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+      - name: Build horse-server and WebUI
+        run: |
+          cargo build --locked -p horse-server
+          cd webui && npm ci && npm run build
+      - name: Live-backend browser acceptance (real horse-server, same-origin, isolated fixtures)
+        env:
+          DATABASE_URL: postgres://horse:horse-ci-only@127.0.0.1:5432/horse_live
+          HORSE_VAULT_DIR: /tmp/horse-live-vault
+          HORSE_WEBUI_DIR: ${{ github.workspace }}/webui/dist
+          HORSE_PRINCIPALS_JSON: '[{"actor":"sup-1","role":"supervisor","token":"dev-sup-token-long-1234"},{"actor":"owner-1","role":"application_owner","token":"dev-owner-token-long-1234"},{"actor":"suite-1","role":"approved_test_service","token":"dev-suite-token-long-1234"},{"actor":"ai-1","role":"ai_service","token":"dev-ai-token-long-12345"},{"actor":"rev-1","role":"independent_reviewer","token":"dev-rev-token-long-12345"},{"actor":"op-1","role":"operator","token":"dev-op-token-long-123456"}]'
+          HORSE_TEST_API: http://127.0.0.1:8000
+          HORSE_TEST_WEB: http://127.0.0.1:8000
+        run: |
+          ./target/debug/horse-server serve --port 8000 >/tmp/horse-server.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8000/health >/dev/null && break || sleep 1; done
+          cd webui
+          npx playwright-core install --with-deps chromium
+          node browser-live-test.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webui-live-screenshots-${{ github.sha }}
+          path: webui/browser-test-results/*.png

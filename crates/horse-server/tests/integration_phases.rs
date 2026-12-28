@@ -145,6 +145,38 @@ async fn security_controls_regression() {
     let (code, _) = call(router.clone(), "POST", &format!("/claims/{cid}/reviews"), Some("tok-rev"), None,
         Some(serde_json::json!({"decision":"confirmed","rationale":"sufficient"}))).await;
     assert_eq!(code, StatusCode::OK);
+    // Review history & evidence detail endpoints enforce engagement isolation & redaction.
+    let (code, rev_hist) = call(router.clone(), "GET", &format!("/claims/{cid}/reviews"), Some("tok-rev"), None, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(rev_hist["reviews"][0]["decision"], "confirmed");
+    assert_eq!(rev_hist["reviews"][0]["rationale"], "sufficient");
+    let (code, rev_hist_ai) = call(router.clone(), "GET", &format!("/claims/{cid}/reviews"), Some("tok-ai"), None, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(rev_hist_ai["reviews"][0]["reviewer_id"], "[redacted]");
+    let (code, _) = call(router.clone(), "GET", &format!("/claims/{cid}/reviews"), Some("tok-stranger"), None, None).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "non-member review history access");
+    // Paginated listing returns explicit total/truncated metadata & enforces membership.
+    let (code, eng_page) = call(router.clone(), "GET", "/engagements/list?limit=1&offset=0", Some("tok-sup"), None, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(eng_page["total"].as_i64().unwrap() >= 1);
+    assert_eq!(eng_page["limit"], 1);
+    let (code, obs_page) = call(router.clone(), "GET", &format!("/engagements/{eid}/observations?limit=1&offset=0"), Some("tok-rev"), None, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(obs_page["total"], 1);
+    assert_eq!(obs_page["truncated"], false);
+    // Structured scope objects & verified redacted evidence metadata.
+    let (code, scope_out) = call(router.clone(), "GET", &format!("/engagements/{eid}/scope"), Some("tok-rev"), None, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(scope_out["items"][0]["disposition"], "included");
+    let (code, red_obs) = call(router.clone(), "GET", &format!("/observations/{oid}/redacted?engagement_id={eid}"), Some("tok-rev"), None, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(red_obs["integrity_verified"], true);
+    assert_eq!(red_obs["associated_claims"][0]["id"], cid);
+    // LLM selection preserves model IDs with colons verbatim.
+    let (code, llm_sel) = call(router.clone(), "POST", "/llm/selection", Some("tok-sup"), None,
+        Some(serde_json::json!({"provider":"ollama","model":"llama3.1:8b-instruct:q4_K_M"}))).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(llm_sel["model"], "llama3.1:8b-instruct:q4_K_M");
     // Non-member cannot read the report; supervisor can, traceability computed.
     let (code, _) = call(router.clone(), "GET", &format!("/reports/{eid}"), Some("tok-stranger"), None, None).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "non-member report access");
