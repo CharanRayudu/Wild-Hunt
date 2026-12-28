@@ -75,3 +75,20 @@ Updated 2026-12-28 after the Phases 1–3 closure pass.
 
 Phase 5 (AI/memory evaluation) and Phase 6 (full supervision interfaces) remain
 deferred and are not claimed.
+
+## Phase 4.1 additions (2026-12-28, operational assurance closure)
+
+| Requirement | Status | Independently tested | Evidence | Remaining limitation |
+|---|---|---|---|---|
+| Evidence integrity as publication requirement (P0) | Implemented | Yes | `evidence_publication_gate`: tampering vault bytes flips report to `blocked_withheld_findings`, published findings 0, withheld 1, SARIF results 0 | SARIF is only as complete as the withheld list is reviewed by a human |
+| Production config + storage startup validation (P0) | Implemented | Yes | Live starts exit 2 with clear errors: no storage backend, and s3 backend without credentials; strong config serves | Reachability probe treats S3 404 as reachable (endpoint answered) |
+| Complete vault recovery verification (P0) | Implemented | Yes | `horse-server verify-vault [engagement]`: recovered engagement verified 1/1 (exit 0); same tool correctly failed 22 legacy dev observations whose bytes lived in ephemeral test vaults | System-wide verification of the old dev DB will keep failing until those artifacts are re-captured or dispositioned |
+| CI commit-specific + reproducible (P1) | Implemented | Pending this push | `ci.yml`: push checkouts must equal `github.sha`, toolchain pinned 1.101.0, `cargo test --locked`, MinIO fixture in CI | Confirming evidence is the GitHub run for this commit |
+| Strict principal validation (P1) | Implemented | Yes | `strict_principal_validation`: unknown role is a config error; shared tokens across principals fail production validation | Token strength is length-only; entropy/rotation is the secret store's job |
+| Real MinIO integration (P1) | Partially demonstrated | External S3 server | `s3_real_minio_integration` passed against moto's S3 server (bucket create, SigV4 PUT/GET 200s logged); CI runs the same test against a real MinIO container | MinIO itself unavailable in this environment: Docker Hub pull denied by local mirror and upstream binary distribution returns 410 (project archived) |
+| Hardened deployment runtime (P1) | Implemented | Yes | `docker compose up postgres horse-server` (built image): health OK, `docker inspect` shows User=horse, ReadonlyRootfs=true, CapDrop=[ALL] | Hardened profile still not exercised in CI (compose build time) |
+| OpenTelemetry collector acceptance (P1) | Implemented | Yes | Fixed exporter (rt-tokio + blocking client; earlier batch thread panicked); mock OTLP receiver captured 670 bytes containing the `horse_startup` span | Capture fixture is a mock receiver, not a full collector; no trace querying asserted |
+| Concurrent lifecycle/cancellation (P1) | Implemented | Yes | `concurrent_lifecycle_consistency`: 5 raced run-vs-stop iterations all end stopped, zero runs left running, zero auto-confirmed claims | Race is exercised at DB-operation speed; no long-running suite exists yet to race |
+| Retention / scope expiration / recovery objectives (P2) | Implemented | Yes | Migration 0003 `expires_at`; expired inclusion denies authorization (gate test); `docs/operations/retention-and-recovery.md` (90-day retention proposal, RPO 24h, RTO 4h tied to the proven drill: 30 engagements restored, 1/1 artifacts verified) | RPO/RTO and retention periods are proposed pilot values awaiting owner approval; scheduled backup automation deferred |
+
+Nothing in Phase 4.1 changes the Phase 5/6 deferrals.

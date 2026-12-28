@@ -6,9 +6,25 @@ use sqlx::postgres::PgPoolOptions;
 #[tokio::main]
 async fn main() {
     let _otel_provider = telemetry::init();
+    { let _span = tracing::info_span!("horse_startup", service = "horse-server").entered(); tracing::info!("startup"); }
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("verify-vault") {
+        // Recovery verification (Phase 4.1 P0): every observation in the
+        // DATABASE_URL database must have vault bytes matching its digest.
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL required for verify-vault");
+        let pool = PgPoolOptions::new().max_connections(2).connect(&url).await.expect("connect PostgreSQL");
+        let filter: Option<uuid::Uuid> = args.get(2).and_then(|s| s.parse().ok());
+        let rows: Vec<(uuid::Uuid, uuid::Uuid, String)> = sqlx::query_as("SELECT id, engagement_id, digest FROM observations WHERE ($1::uuid IS NULL OR engagement_id = $1) ORDER BY created_at")
+            .bind(filter).fetch_all(&pool).await.expect("read observations");
+        let mut failed: Vec<String> = Vec::new();
+        for (oid, eid, digest) in &rows {
+            if horse_server::vault::retrieve(*eid, digest).await.is_err() { failed.push(oid.to_string()); }
+        }
+        println!("{}", serde_json::json!({"total": rows.len(), "verified": rows.len() - failed.len(), "failed": failed}));
+        std::process::exit(if failed.is_empty() { 0 } else { 1 });
+    }
     if args.get(1).map(String::as_str) != Some("serve") {
-        eprintln!("usage: horse-server serve [--port 8000]");
+        eprintln!("usage: horse-server serve [--port 8000] | horse-server verify-vault");
         std::process::exit(2);
     }
     let port: u16 = args.iter().position(|a| a == "--port")
@@ -21,6 +37,14 @@ async fn main() {
     if let Err(e) = auth::validate_config(&auth_cfg, production) {
         eprintln!("production auth configuration invalid: {e}");
         std::process::exit(2);
+    }
+    // Storage startup validation (Phase 4.1 P0): production must name its
+    // backend explicitly and the backend must be reachable/writable.
+    if production {
+        match horse_server::vault::startup_check(true).await {
+            Ok(msg) => tracing::info!("storage: {msg}"),
+            Err(e) => { eprintln!("production storage invalid: {e:?}"); std::process::exit(2); }
+        }
     }
     if auth_cfg.principals.is_empty() && !auth_cfg.allow_header_auth {
         tracing::warn!("fail-closed: no HORSE_PRINCIPALS_JSON and HORSE_ALLOW_HEADER_AUTH != 1: all authenticated endpoints will deny (health remains public)");

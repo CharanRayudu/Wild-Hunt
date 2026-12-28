@@ -48,8 +48,8 @@ async fn phases_1_to_3_integration() {
     let eng = policy::create_engagement(&pool, "sup-1", Role::Supervisor, "fixture-it").await.unwrap();
     let eid: Uuid = eng["id"].as_str().unwrap().parse().unwrap();
     policy::add_member(&pool, "sup-1", Role::Supervisor, eid, "owner-1", "application_owner").await.unwrap();
-    let s1 = policy::set_scope(&pool, "owner-1", Role::ApplicationOwner, eid, "fixture-it", "included", None).await.unwrap();
-    let s2 = policy::set_scope(&pool, "owner-1", Role::ApplicationOwner, eid, "prod", "excluded", None).await.unwrap();
+    let s1 = policy::set_scope(&pool, "owner-1", Role::ApplicationOwner, eid, "fixture-it", "included", None, None).await.unwrap();
+    let s2 = policy::set_scope(&pool, "owner-1", Role::ApplicationOwner, eid, "prod", "excluded", None, None).await.unwrap();
     assert!(s2["policy_revision"].as_i64().unwrap() > s1["policy_revision"].as_i64().unwrap());
     assert!(policy::check_access(&pool, eid, "owner-1", Role::ApplicationOwner).await.unwrap());
     assert!(!policy::check_access(&pool, eid, "stranger", Role::Operator).await.unwrap());
@@ -226,4 +226,87 @@ async fn s3_adapter_against_mock_s3() {
     // Tamper server-side: integrity verification must reject.
     for v in store_map.lock().unwrap().values_mut() { *v = b"evil".to_vec(); }
     assert!(s3.get(eng, &digest).await.is_err());
+}
+
+#[tokio::test]
+async fn evidence_publication_gate() {
+    let _g = db_lock().lock().unwrap();
+    let pool = mandatory_pool();
+    migrate(&pool).await;
+    let eng = policy::create_engagement(&pool, "sup-pub", Role::Supervisor, "fixture-pub").await.unwrap();
+    let eid: Uuid = eng["id"].as_str().unwrap().parse().unwrap();
+    policy::add_member(&pool, "sup-pub", Role::Supervisor, eid, "owner-pub", "application_owner").await.unwrap();
+    policy::set_scope(&pool, "owner-pub", Role::ApplicationOwner, eid, "fixture-pub", "included", None, None).await.unwrap();
+    // Scope expiry (P2): an already-expired inclusion must not authorize.
+    policy::set_scope(&pool, "owner-pub", Role::ApplicationOwner, eid, "expired-fix", "included", None, Some("2000-01-01T00:00:00Z")).await.unwrap();
+    assert!(!policy::check_authorized(&pool, eid, "expired-fix").await.unwrap(), "expired scope must deny");
+    let rid = Uuid::new_v4();
+    sqlx::query("INSERT INTO requirements(id,engagement_id,req_code) VALUES ($1,$2,'ASVS-PUB')").bind(rid).bind(eid).execute(&pool).await.unwrap();
+    let obs = services::intake_observation(&pool, "suite", Role::ApprovedTestService, eid, "fixture-pub",
+        b"pub evidence bytes", Some("v1"), Some("p41"), Some("stack trace")).await.unwrap();
+    let oid: Uuid = obs["id"].as_str().unwrap().parse().unwrap();
+    let claim = services::submit_claim(&pool, "ai", Role::AiService, eid, rid, &[oid], None, None, Some("p41")).await.unwrap();
+    let cid: Uuid = claim["id"].as_str().unwrap().parse().unwrap();
+    services::review_claim(&pool, "rev-pub", Role::IndependentReviewer, cid, "confirmed", Some("ok")).await.unwrap();
+    let ok_report = services::build_report(&pool, eid).await.unwrap();
+    assert_eq!(ok_report["publication"], "publishable");
+    assert_eq!(ok_report["confirmed_findings"].as_array().unwrap().len(), 1);
+    // Tamper with the stored vault bytes: the finding must be withheld from
+    // publication and from SARIF, while remaining visible as withheld.
+    let digest: (String,) = sqlx::query_as("SELECT digest FROM observations WHERE id=$1").bind(oid).fetch_one(&pool).await.unwrap();
+    let vault_dir = std::env::var("HORSE_VAULT_DIR").unwrap();
+    std::fs::write(format!("{}/{}/{}.bin", vault_dir, eid, digest.0), b"tampered-bytes").unwrap();
+    let blocked = services::build_report(&pool, eid).await.unwrap();
+    assert_eq!(blocked["publication"], "blocked_withheld_findings");
+    assert_eq!(blocked["confirmed_findings"].as_array().unwrap().len(), 0, "non-verifying finding must not publish");
+    assert_eq!(blocked["withheld_findings"].as_array().unwrap().len(), 1, "withheld finding stays audit-visible");
+    let sarif = services::to_sarif(&blocked);
+    assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 0, "SARIF must not contain withheld findings");
+}
+
+#[tokio::test]
+async fn concurrent_lifecycle_consistency() {
+    let _g = db_lock().lock().unwrap();
+    let pool = mandatory_pool();
+    migrate(&pool).await;
+    for i in 0..5 {
+        let eng = policy::create_engagement(&pool, "sup-cc", Role::Supervisor, "fixture-cc").await.unwrap();
+        let eid: Uuid = eng["id"].as_str().unwrap().parse().unwrap();
+        policy::add_member(&pool, "sup-cc", Role::Supervisor, eid, "owner-cc", "application_owner").await.unwrap();
+        policy::set_scope(&pool, "owner-cc", Role::ApplicationOwner, eid, "fixture-cc", "included", None, None).await.unwrap();
+        let rid = Uuid::new_v4();
+        sqlx::query("INSERT INTO requirements(id,engagement_id,req_code) VALUES ($1,$2,'ASVS-CC')").bind(rid).bind(eid).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO coverage(id,engagement_id,requirement_id,status) VALUES ($1,$2,$3,'not_assessed')").bind(Uuid::new_v4()).bind(eid).bind(rid).execute(&pool).await.unwrap();
+        services::intake_observation(&pool, "suite", Role::ApprovedTestService, eid, "fixture-cc",
+            b"cc stack trace", Some("v1"), Some("cc"), Some("stack trace")).await.unwrap();
+        // Race the approved-scope automation against a supervisor stop.
+        let (run_res, stop_res) = tokio::join!(
+            horse_server::automation::run_automation(&pool, "sup-cc", Role::Supervisor, eid, "cc"),
+            policy::stop(&pool, "sup-cc", Role::Supervisor, eid));
+        let _ = (run_res, stop_res);
+        let eng_status: (String,) = sqlx::query_as("SELECT status FROM engagements WHERE id=$1").bind(eid).fetch_one(&pool).await.unwrap();
+        assert_eq!(eng_status.0, "stopped", "iteration {i}: engagement must end stopped");
+        let running: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM runs WHERE engagement_id=$1 AND status='running'").bind(eid).fetch_one(&pool).await.unwrap();
+        assert_eq!(running.0, 0, "iteration {i}: no run may remain running after stop");
+        let confirmed: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM claims WHERE engagement_id=$1 AND status='confirmed'").bind(eid).fetch_one(&pool).await.unwrap();
+        assert_eq!(confirmed.0, 0, "iteration {i}: automation must never confirm a finding");
+    }
+}
+
+#[tokio::test]
+async fn s3_real_minio_integration() {
+    // Dedicated mandatory gate: run via scripts/run-minio-acceptance.* or CI's
+    // MinIO step. Fails (never silently passes) when no endpoint is configured.
+    let endpoint = std::env::var("HORSE_S3_TEST_ENDPOINT")
+        .expect("MANDATORY MINIO GATE: HORSE_S3_TEST_ENDPOINT must point at a real MinIO/S3 server");
+    let access = std::env::var("HORSE_S3_TEST_ACCESS_KEY").unwrap_or_else(|_| "horse".into());
+    let secret = std::env::var("HORSE_S3_TEST_SECRET_KEY").unwrap_or_else(|_| "horse-pilot-only".into());
+    let bucket = format!("horse-it-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let s3 = S3Store::new(&endpoint, &bucket, &access, &secret, "us-east-1");
+    s3.create_bucket().await.expect("create bucket on real S3");
+    let eng = Uuid::new_v4();
+    let data = b"real minio evidence bytes";
+    let digest = horse_server::services::digest_hex(data);
+    s3.put(eng, &digest, data).await.expect("put to real S3");
+    assert_eq!(s3.get(eng, &digest).await.expect("get from real S3"), data);
 }

@@ -38,7 +38,7 @@ pub async fn create_engagement(pool: &PgPool, actor: &str, role: Role, fixture_i
     Ok(serde_json::json!({"id": id, "fixture_id": fixture_id, "policy_revision": 1, "status": "authorized"}))
 }
 
-pub async fn set_scope(pool: &PgPool, actor: &str, role: Role, engagement_id: Uuid, name: &str, disposition: &str, reason: Option<&str>) -> Result<serde_json::Value> {
+pub async fn set_scope(pool: &PgPool, actor: &str, role: Role, engagement_id: Uuid, name: &str, disposition: &str, reason: Option<&str>, expires_at: Option<&str>) -> Result<serde_json::Value> {
     if !matches!(role, Role::SecurityArchitect | Role::ApplicationOwner) {
         audit(pool, actor, role.as_str(), "set_scope", &engagement_id.to_string(), "denied").await.ok();
         return Err(HorseError::Denied("only security_architect/application_owner change scope".into()));
@@ -50,8 +50,11 @@ pub async fn set_scope(pool: &PgPool, actor: &str, role: Role, engagement_id: Uu
     let revision: (i32,) = sqlx::query_as("UPDATE engagements SET policy_revision = policy_revision + 1 WHERE id=$1 RETURNING policy_revision")
         .bind(engagement_id).fetch_optional(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?
         .ok_or_else(|| HorseError::NotFound("unknown engagement".into()))?;
-    sqlx::query("INSERT INTO scope_items(id,engagement_id,name,disposition,reason,policy_revision) VALUES ($1,$2,$3,$4,$5,$6)")
-        .bind(id).bind(engagement_id).bind(name).bind(disposition).bind(reason).bind(revision.0)
+    let expires: Option<chrono::DateTime<chrono::Utc>> = expires_at
+        .map(|s| chrono::DateTime::parse_from_rfc3339(s).map(|d| d.with_timezone(&chrono::Utc)))
+        .transpose().map_err(|_| HorseError::Invalid("expires_at must be RFC3339".into()))?;
+    sqlx::query("INSERT INTO scope_items(id,engagement_id,name,disposition,reason,policy_revision,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+        .bind(id).bind(engagement_id).bind(name).bind(disposition).bind(reason).bind(revision.0).bind(expires)
         .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     audit_tx(&mut tx, actor, role.as_str(), "set_scope", &id.to_string(), "accepted").await?;
     tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
@@ -89,6 +92,7 @@ pub async fn check_authorized(pool: &PgPool, engagement_id: Uuid, scope_name: &s
     let row: Option<(String,)> = sqlx::query_as(
         "SELECT s.disposition FROM scope_items s JOIN engagements e ON e.id=s.engagement_id \
          WHERE s.engagement_id=$1 AND s.name=$2 AND e.status NOT IN ('stopped','revoked') \
+         AND (s.expires_at IS NULL OR s.expires_at > now()) AND (e.expires_at IS NULL OR e.expires_at > now()) \
          ORDER BY s.policy_revision DESC LIMIT 1")
         .bind(engagement_id).bind(scope_name).fetch_optional(pool).await
         .map_err(|e| HorseError::Unavailable(e.to_string()))?;

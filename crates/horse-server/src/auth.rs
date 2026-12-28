@@ -11,15 +11,30 @@ use crate::{error::{HorseError, Result}, models::Role};
 pub struct Principal { pub actor: String, pub role: Role, token_hash: String, token_len: usize }
 
 #[derive(Debug, Clone, Default)]
-pub struct AuthConfig { pub principals: Vec<Principal>, pub allow_header_auth: bool }
+pub struct AuthConfig { pub principals: Vec<Principal>, pub allow_header_auth: bool, pub invalid_entries: Vec<String> }
+
+pub fn parse_role_strict(s: &str) -> Option<Role> {
+    Some(match s { "security_architect"=>Role::SecurityArchitect, "application_owner"=>Role::ApplicationOwner,
+        "supervisor"=>Role::Supervisor, "independent_reviewer"=>Role::IndependentReviewer,
+        "ai_service"=>Role::AiService, "approved_test_service"=>Role::ApprovedTestService,
+        "operator"=>Role::Operator, _=>return None })
+}
 
 pub fn hash_token(token: &str) -> String { format!("{:x}", Sha256::digest(token.as_bytes())) }
 
 impl AuthConfig {
     /// Build from (actor, role, plaintext token) triples; only hashes are kept.
     pub fn from_tokens(items: &[(&str, &str, &str)]) -> Self {
-        AuthConfig { allow_header_auth: false, principals: items.iter().map(|(a, r, t)| Principal {
-            actor: (*a).into(), role: Role::parse(r), token_hash: hash_token(t), token_len: t.len() }).collect() }
+        let mut invalid_entries = Vec::new();
+        let mut principals = Vec::new();
+        for (a, r, tok) in items {
+            match parse_role_strict(r) {
+                Some(role) if !a.is_empty() && !tok.is_empty() => principals.push(Principal {
+                    actor: (*a).into(), role, token_hash: hash_token(tok), token_len: tok.len() }),
+                _ => invalid_entries.push(format!("invalid principal entry actor={a} role={r}")),
+            }
+        }
+        AuthConfig { allow_header_auth: false, principals, invalid_entries }
     }
 }
 
@@ -43,7 +58,7 @@ pub fn load_from_env() -> AuthConfig {
         principals.extend(load_file_principals(&path));
     }
     let allow_header_auth = std::env::var("HORSE_ALLOW_HEADER_AUTH").map(|v| v == "1").unwrap_or(false);
-    AuthConfig { principals, allow_header_auth }
+    AuthConfig { principals, allow_header_auth, invalid_entries: Vec::new() }
 }
 
 /// Least-privilege permission matrix (Phase 4): role -> permitted actions.
@@ -74,6 +89,9 @@ pub fn permitted(role: Role, action: Action) -> bool {
 /// Production configuration validation (Phase 4): in production, principals
 /// are mandatory, header auth is forbidden, and tokens must be strong.
 pub fn validate_config(cfg: &AuthConfig, production: bool) -> std::result::Result<(), String> {
+    if !cfg.invalid_entries.is_empty() {
+        return Err(format!("invalid principal configuration: {}", cfg.invalid_entries.join("; ")));
+    }
     if !production { return Ok(()); }
     if cfg.principals.is_empty() { return Err("production requires HORSE_PRINCIPALS_JSON or HORSE_PRINCIPALS_FILE".into()); }
     if cfg.allow_header_auth { return Err("production forbids HORSE_ALLOW_HEADER_AUTH=1".into()); }
@@ -81,6 +99,10 @@ pub fn validate_config(cfg: &AuthConfig, production: bool) -> std::result::Resul
     for p in &cfg.principals {
         if !actors.insert(&p.actor) { return Err(format!("duplicate principal actor: {}", p.actor)); }
         if p.token_len < 24 { return Err(format!("principal {} token too short for production (min 24 chars)", p.actor)); }
+    }
+    let mut hashes = std::collections::HashSet::new();
+    for p in &cfg.principals {
+        if !hashes.insert(&p.token_hash) { return Err("duplicate token shared by multiple principals".into()); }
     }
     Ok(())
 }
@@ -119,7 +141,7 @@ pub fn resolve(headers: &HeaderMap, cfg: &AuthConfig) -> Result<(String, Role)> 
 mod tests {
     use super::*;
     fn cfg() -> AuthConfig {
-        AuthConfig { principals: vec![Principal { actor: "rev-1".into(), role: Role::IndependentReviewer, token_hash: hash_token("secret"), token_len: 6 }],
+        AuthConfig { principals: vec![Principal { actor: "rev-1".into(), role: Role::IndependentReviewer, token_hash: hash_token("secret"), token_len: 6 }], invalid_entries: Vec::new(),
                      allow_header_auth: false }
     }
     #[test]
@@ -139,6 +161,13 @@ mod tests {
         assert!(permitted(Role::IndependentReviewer, Action::ReviewClaim));
         assert!(!permitted(Role::ApprovedTestService, Action::SetScope));
         assert!(!permitted(Role::Operator, Action::ReadAudit));
+    }
+    #[test]
+    fn strict_principal_validation() {
+        let bad_role = AuthConfig::from_tokens(&[("a", "superadmin", "a-very-long-production-token-123")]);
+        assert!(validate_config(&bad_role, false).is_err(), "unknown role must be a config error, not a silent Operator");
+        let dup = AuthConfig::from_tokens(&[("a", "supervisor", "a-very-long-production-token-123"), ("b", "supervisor", "a-very-long-production-token-123")]);
+        assert!(validate_config(&dup, true).is_err(), "shared tokens across principals must fail in production");
     }
     #[test]
     fn production_config_validation() {

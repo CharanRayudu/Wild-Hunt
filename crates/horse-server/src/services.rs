@@ -147,6 +147,7 @@ pub async fn build_report(pool: &PgPool, engagement_id: Uuid) -> Result<serde_js
     // Traceability is computed: snapshot + revision verified against DB
     // digests AND the stored vault bytes for every evidence observation.
     let mut confirmed = Vec::new();
+    let mut withheld: Vec<serde_json::Value> = Vec::new();
     for (cid, rid, obs, reviewer, snapshot, rev) in &findings {
         let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, digest FROM observations WHERE id = ANY($1) AND engagement_id=$2")
             .bind(obs).bind(engagement_id).fetch_all(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
@@ -154,15 +155,23 @@ pub async fn build_report(pool: &PgPool, engagement_id: Uuid) -> Result<serde_js
         let mut vault_ok = true;
         for oid in obs { match db.get(oid) { Some(d) if vault::retrieve(engagement_id, d).await.is_ok() => {}, _ => vault_ok = false } }
         let traceable = vault_ok && verify_snapshot_revision(snapshot, obs, &db, Some(*rev));
-        confirmed.push(serde_json::json!({
+        let finding = serde_json::json!({
             "claim_id": cid, "requirement_id": rid, "evidence": obs, "reviewer": reviewer,
-            "traceable": traceable, "snapshot_hash": snapshot["snapshot_hash"] }));
+            "traceable": traceable, "snapshot_hash": snapshot["snapshot_hash"] });
+        // Publication requirement (Phase 4.1 P0): a finding whose evidence
+        // does not verify is WITHHELD from publication (and from SARIF, which
+        // is built from confirmed_findings) -- visible here, never silently dropped.
+        if traceable { confirmed.push(finding); } else { withheld.push(finding); }
     }
     let coverage: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
         "SELECT requirement_id,status,reason FROM coverage WHERE engagement_id=$1")
         .bind(engagement_id).fetch_all(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     Ok(serde_json::json!({
+        "publication": if withheld.is_empty() { "publishable" } else { "blocked_withheld_findings" },
         "engagement_id": engagement_id, "confirmed_findings": confirmed,
+        "withheld_findings": withheld.iter().map(|f| serde_json::json!({
+            "claim_id": f["claim_id"], "requirement_id": f["requirement_id"],
+            "reason": "evidence integrity verification failed (snapshot, revision, or vault bytes)" })).collect::<Vec<_>>(),
         "coverage": coverage.iter().map(|(r,s,why)| serde_json::json!({"requirement_id": r, "status": s, "reason": why})).collect::<Vec<_>>(),
         "limitations": "Black-box observed behavior only; no code-level root cause without supporting material (§5.3). Unassessed/excluded items disclosed, not implied tested."
     }))

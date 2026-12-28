@@ -29,7 +29,7 @@ fn require(role: Role, action: auth_mod::Action) -> Result<()> {
 }
 
 #[derive(Deserialize)] pub struct EngagementIn { fixture_id: String }
-#[derive(Deserialize)] pub struct ScopeIn { name: String, disposition: String, reason: Option<String> }
+#[derive(Deserialize)] pub struct ScopeIn { name: String, disposition: String, reason: Option<String>, expires_at: Option<String> }
 #[derive(Deserialize)] pub struct RequirementIn { req_code: String, applicability: Option<String> }
 #[derive(Deserialize)] pub struct ObservationIn { engagement_id: Uuid, source_id: String, content: String, fixture_revision: Option<String>, suite_version: Option<String>, summary: Option<String> }
 #[derive(Deserialize)] pub struct ClaimIn { engagement_id: Uuid, requirement_id: Uuid, observation_ids: Vec<Uuid>, uncertainty: Option<String>, alternative_explanation: Option<String>, model_version: Option<String> }
@@ -61,7 +61,7 @@ async fn create_engagement(State(s): State<AppState>, headers: HeaderMap, Json(b
 }
 async fn set_scope(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<ScopeIn>) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::SetScope)?; guard(&s, id, &a, r).await?;
-    Ok(Json(policy::set_scope(&s.pool, &a, r, id, &b.name, &b.disposition, b.reason.as_deref()).await?))
+    Ok(Json(policy::set_scope(&s.pool, &a, r, id, &b.name, &b.disposition, b.reason.as_deref(), b.expires_at.as_deref()).await?))
 }
 async fn get_scope(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;

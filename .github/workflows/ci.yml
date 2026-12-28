@@ -33,15 +33,34 @@ jobs:
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
           git fetch --depth 20 origin "$REF"
           git checkout -B work FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Mandatory gates (unit + integration + security regression)
+          # Commit-specific (Phase 4.1): on push, the checkout must be exactly
+          # the triggering commit; anything else fails the job.
+          if [ "${{ github.event_name }}" = "push" ] && [ "$(git rev-parse HEAD)" != "${{ github.sha }}" ]; then
+            echo "checkout commit mismatch: $(git rev-parse HEAD) != ${{ github.sha }}" >&2; exit 1
+          fi
+          echo "checked out $(git rev-parse HEAD)" 
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
+      - name: Real MinIO (S3-compatible) fixture
         run: |
-          cargo test --workspace
+          docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER=horse -e MINIO_ROOT_PASSWORD=horse-pilot-only minio/minio:latest server /data
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:9000/minio/health/live && break || sleep 2; done
+      - name: Mandatory gates (unit + integration + security regression)
+        env:
+          HORSE_S3_TEST_ENDPOINT: http://127.0.0.1:9000
+          HORSE_S3_TEST_ACCESS_KEY: horse
+          HORSE_S3_TEST_SECRET_KEY: horse-pilot-only
+        run: |
+          cargo test --locked --workspace
           # A mandatory gate that did not run is a failure, never a pass.
-          cargo test -p horse-server --test integration_phases -- --nocapture 2>&1 | tee /tmp/it.log
+          cargo test --locked -p horse-server --test integration_phases -- --nocapture 2>&1 | tee /tmp/it.log
           grep -q "phases_1_to_3_integration ... ok" /tmp/it.log
           grep -q "security_controls_regression ... ok" /tmp/it.log
           grep -q "s3_adapter_against_mock_s3 ... ok" /tmp/it.log
+          grep -q "evidence_publication_gate ... ok" /tmp/it.log
+          grep -q "concurrent_lifecycle_consistency ... ok" /tmp/it.log
+          grep -q "s3_real_minio_integration ... ok" /tmp/it.log
 
   webui:
     runs-on: ubuntu-latest
@@ -57,6 +76,12 @@ jobs:
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
           git fetch --depth 20 origin "$REF"
           git checkout -B work FETCH_HEAD
+          # Commit-specific (Phase 4.1): on push, the checkout must be exactly
+          # the triggering commit; anything else fails the job.
+          if [ "${{ github.event_name }}" = "push" ] && [ "$(git rev-parse HEAD)" != "${{ github.sha }}" ]; then
+            echo "checkout commit mismatch: $(git rev-parse HEAD) != ${{ github.sha }}" >&2; exit 1
+          fi
+          echo "checked out $(git rev-parse HEAD)" 
       - uses: actions/setup-node@v4
         with:
           node-version: "24"

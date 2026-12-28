@@ -17,6 +17,7 @@ pub trait ArtifactStore: Send + Sync {
 pub struct LocalFileStore { root: PathBuf }
 
 impl LocalFileStore {
+    pub fn root_for_check(&self) -> PathBuf { self.root.clone() }
     pub fn new(root: PathBuf) -> Self { Self { root } }
     pub fn from_env() -> Self {
         Self::new(PathBuf::from(std::env::var("HORSE_VAULT_DIR").unwrap_or_else(|_| "vault".into())))
@@ -56,6 +57,29 @@ impl ArtifactStore for LocalFileStore {
 
 pub fn artifact_ref(engagement_id: Uuid, digest: &str) -> String { format!("vault://{engagement_id}/{digest}") }
 
+/// Startup storage validation (Phase 4.1): in production the backend must be
+/// explicitly selected; `s3` requires complete credentials and a reachable
+/// endpoint, `local` requires a writable vault directory.
+pub async fn startup_check(production: bool) -> Result<String> {
+    let backend = std::env::var("HORSE_STORAGE_BACKEND").unwrap_or_default();
+    if production && backend.is_empty() {
+        return Err(HorseError::Invalid("production requires HORSE_STORAGE_BACKEND=local|s3".into()));
+    }
+    if backend == "s3" {
+        let s3 = S3Store::from_env().ok_or_else(|| HorseError::Invalid(
+            "s3 backend requires HORSE_S3_ENDPOINT, HORSE_S3_BUCKET, HORSE_S3_ACCESS_KEY, HORSE_S3_SECRET_KEY".into()))?;
+        s3.probe().await?;
+        Ok("s3 backend reachable".into())
+    } else {
+        let root = LocalFileStore::from_env().root_for_check();
+        std::fs::create_dir_all(&root).map_err(|e| HorseError::Unavailable(e.to_string()))?;
+        let probe = root.join(".horse-write-probe");
+        std::fs::write(&probe, b"probe").map_err(|e| HorseError::Unavailable(e.to_string()))?;
+        let _ = std::fs::remove_file(&probe);
+        Ok(format!("local vault writable at {}", root.display()))
+    }
+}
+
 // ---------- S3-compatible adapter (Phase 4, SigV4 path-style) ----------
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
     use sha2::{Digest, Sha256};
@@ -94,6 +118,25 @@ impl S3Store {
         let signature = hex(&hmac_sha256(&k_signing, to_sign.as_bytes()));
         vec![("x-amz-content-sha256".into(), payload_hash.into()), ("x-amz-date".into(), amz_date),
              ("authorization".into(), format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={signature}", self.access))]
+    }
+    /// Reachability probe: a signed GET for a random probe key; 404 means the
+    /// endpoint answered (reachable), transport/5xx errors mean it did not.
+    pub async fn probe(&self) -> Result<()> {
+        match self.get(Uuid::nil(), &crate::services::digest_hex(b"horse-probe-absent")).await {
+            Ok(_) => Ok(()),
+            Err(HorseError::Unavailable(msg)) if msg.contains("404") || msg.contains("status 404") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    pub async fn create_bucket(&self) -> Result<()> {
+        let path = format!("/{}", self.bucket);
+        let host = self.endpoint.trim_start_matches("http://").trim_start_matches("https://").to_string();
+        let empty = crate::services::digest_hex(b"");
+        let mut req = self.client.put(format!("{}{path}", self.endpoint));
+        for (k, v) in self.signed_headers("PUT", &path, &host, &empty) { req = req.header(k, v); }
+        let resp = req.send().await.map_err(|e| HorseError::Unavailable(format!("s3 create-bucket: {e}")))?;
+        if resp.status().is_success() || resp.status().as_u16() == 409 { Ok(()) }
+        else { Err(HorseError::Unavailable(format!("s3 create-bucket status {}", resp.status()))) }
     }
     fn url_and_host(&self, engagement_id: Uuid, digest: &str) -> (String, String, String) {
         let path = format!("/{}/{engagement_id}/{digest}.bin", self.bucket);
