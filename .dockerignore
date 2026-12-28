@@ -1,0 +1,13 @@
+target/
+.pytest_cache/
+.pytest-tmp*/
+*.db
+acceptance.log
+webui/node_modules/
+webui/dist/
+vault/
+backups/
+.git/
+skills/
+*.docx
+LOCAL_AUTOMATION_NOTES.md

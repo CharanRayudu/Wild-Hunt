@@ -4,7 +4,7 @@
 //! Fixtures are isolated: every test builds a unique engagement, unique
 //! actors/tokens, and a per-process temporary vault.
 use axum::{body::Body, http::{Request, StatusCode}, Router};
-use horse_server::{api, auth::AuthConfig, models::Role, policy, services};
+use horse_server::{api, auth::AuthConfig, models::Role, policy, services, vault::{ArtifactStore, S3Store}};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::sync::{Mutex, Once, OnceLock};
 use tower::ServiceExt;
@@ -70,10 +70,20 @@ async fn phases_1_to_3_integration() {
     let report = services::build_report(&pool, eid).await.unwrap();
     assert_eq!(report["confirmed_findings"][0]["traceable"], true, "traceability must be computed incl. vault bytes");
     assert!(report["confirmed_findings"][0]["snapshot_hash"].as_str().unwrap().len() == 64);
-    // Cancellation integrity: stopped engagement denies automation; stop != completed.
+    // Review-revision consistency: a later inconclusive review supersedes the
+    // confirmed one (latest review wins); re-confirming restores the finding.
+    services::review_claim(&pool, "rev-1", Role::IndependentReviewer, cid, "inconclusive", Some("reconsidered")).await.unwrap();
+    assert_eq!(services::build_report(&pool, eid).await.unwrap()["confirmed_findings"].as_array().unwrap().len(), 0);
+    services::review_claim(&pool, "rev-1", Role::IndependentReviewer, cid, "confirmed", Some("sufficient on re-review")).await.unwrap();
+    assert_eq!(services::build_report(&pool, eid).await.unwrap()["confirmed_findings"][0]["traceable"], true);
+    // Cancellation integrity: an in-flight run is terminated by stop, never completed.
+    let running = Uuid::new_v4();
+    sqlx::query("INSERT INTO runs(id,engagement_id,profile_ref,status) VALUES ($1,$2,'it','running')").bind(running).bind(eid).execute(&pool).await.unwrap();
     let stop = policy::stop(&pool, "sup-1", Role::Supervisor, eid).await.unwrap();
     assert_eq!(stop["status"], "stopped");
     assert!(horse_server::automation::run_automation(&pool, "sup-1", Role::Supervisor, eid, "it").await.is_err());
+    let run_status: (String,) = sqlx::query_as("SELECT status FROM runs WHERE id=$1").bind(running).fetch_one(&pool).await.unwrap();
+    assert_eq!(run_status.0, "stopped", "in-flight run must terminate as stopped");
 }
 
 #[tokio::test]
@@ -141,6 +151,17 @@ async fn security_controls_regression() {
     let (code, rep) = call(router.clone(), "GET", &format!("/reports/{eid}"), Some("tok-sup"), None, None).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(rep["confirmed_findings"][0]["traceable"], true);
+    // Protected publication (Phase 4): AI audience sees a redacted report and
+    // is denied SARIF export; least-privilege matrix blocks coverage writes.
+    let (code, red) = call(router.clone(), "GET", &format!("/reports/{eid}"), Some("tok-ai"), None, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(red["confirmed_findings"][0]["reviewer"], "[redacted]");
+    assert_eq!(red["confirmed_findings"][0]["evidence"], serde_json::json!([]));
+    let (code, _) = call(router.clone(), "GET", &format!("/reports/{eid}?format=sarif"), Some("tok-ai"), None, None).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "ai must not export SARIF");
+    let (code, _) = call(router.clone(), "POST", &format!("/engagements/{eid}/coverage"), Some("tok-ai"), None,
+        Some(serde_json::json!({"requirement_id": rid, "status":"assessed"}))).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "ai must not set coverage");
     // Cross-engagement artifact access resolves to not-found.
     let (_, eng2) = call(router.clone(), "POST", "/engagements", Some("tok-sup"), None, Some(serde_json::json!({"fixture_id":"other"}))).await;
     let eid2 = eng2["id"].as_str().unwrap();
@@ -151,4 +172,58 @@ async fn security_controls_regression() {
     assert_eq!(code, StatusCode::OK);
     let (code, _) = call(router.clone(), "POST", &format!("/engagements/{eid}/automation/run"), Some("tok-sup"), None, Some(serde_json::json!({}))).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "automation after stop");
+}
+
+#[tokio::test]
+async fn s3_adapter_against_mock_s3() {
+    // Isolated in-process S3-compatible fixture (no external service): a raw
+    // HTTP server storing PUT bodies and serving them on GET. Validates the
+    // SigV4 adapter + integrity verification end to end.
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let store_map: Arc<StdMutex<HashMap<String, Vec<u8>>>> = Arc::new(StdMutex::new(HashMap::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let map2 = store_map.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let map = map2.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut parts = text.splitn(2, "\r\n\r\n");
+                let head = parts.next().unwrap_or("");
+                let mut lines = head.lines();
+                let first = lines.next().unwrap_or("");
+                let mut sp = first.split_whitespace();
+                let method = sp.next().unwrap_or("").to_string();
+                let path = sp.next().unwrap_or("").to_string();
+                let clen: usize = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                let mut body = parts.next().unwrap_or("").as_bytes().to_vec();
+                while body.len() < clen { let mut chunk = vec![0u8; 16384]; let m = sock.read(&mut chunk).await.unwrap_or(0); if m == 0 { break } body.extend_from_slice(&chunk[..m]); }
+                body.truncate(clen);
+                if method == "PUT" {
+                    map.lock().unwrap().insert(path, body);
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+                } else if let Some(data) = { let got = map.lock().unwrap().get(&path).cloned(); got } {
+                    let resp = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", data.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&data).await;
+                } else {
+                    let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n").await;
+                }
+            });
+        }
+    });
+    let s3 = S3Store::new(&format!("http://{addr}"), "horse-vault", "access", "secret", "us-east-1");
+    let eng = Uuid::new_v4();
+    let data = b"s3 evidence bytes";
+    let digest = horse_server::services::digest_hex(data);
+    s3.put(eng, &digest, data).await.unwrap();
+    assert_eq!(s3.get(eng, &digest).await.unwrap(), data);
+    // Tamper server-side: integrity verification must reject.
+    for v in store_map.lock().unwrap().values_mut() { *v = b"evil".to_vec(); }
+    assert!(s3.get(eng, &digest).await.is_err());
 }

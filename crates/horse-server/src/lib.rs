@@ -5,4 +5,5 @@ pub mod error;
 pub mod models;
 pub mod policy;
 pub mod services;
+pub mod telemetry;
 pub mod vault;

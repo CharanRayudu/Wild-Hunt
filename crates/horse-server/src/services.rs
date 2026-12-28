@@ -22,7 +22,7 @@ pub async fn intake_observation(pool: &PgPool, actor: &str, role: Role, engageme
     let digest = digest_hex(content);
     // Actual vault persistence with verified integrity (Phase 2) — the bytes
     // are stored and re-read/verified, not just referenced.
-    let artifact_ref = vault::store(engagement_id, &digest, content)?;
+    let artifact_ref = vault::store(engagement_id, &digest, content).await?;
     let id = Uuid::new_v4();
     let mut tx = pool.begin().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     sqlx::query("INSERT INTO observations(id,engagement_id,source_id,fixture_revision,suite_version,digest,summary,artifact_ref) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
@@ -101,7 +101,7 @@ pub async fn get_artifact(pool: &PgPool, engagement_id: Uuid, observation_id: Uu
         .bind(observation_id).bind(engagement_id).fetch_optional(pool).await
         .map_err(|e| HorseError::Unavailable(e.to_string()))?;
     let (digest,) = row.ok_or_else(|| HorseError::NotFound("observation not in this engagement".into()))?;
-    vault::retrieve(engagement_id, &digest)
+    vault::retrieve(engagement_id, &digest).await
 }
 
 /// Independent adjudication (Table 7). Re-review creates a new revision (§14.1).
@@ -151,7 +151,8 @@ pub async fn build_report(pool: &PgPool, engagement_id: Uuid) -> Result<serde_js
         let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, digest FROM observations WHERE id = ANY($1) AND engagement_id=$2")
             .bind(obs).bind(engagement_id).fetch_all(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
         let db: std::collections::HashMap<Uuid, String> = rows.into_iter().collect();
-        let vault_ok = obs.iter().all(|oid| db.get(oid).map(|d| vault::retrieve(engagement_id, d).is_ok()).unwrap_or(false));
+        let mut vault_ok = true;
+        for oid in obs { match db.get(oid) { Some(d) if vault::retrieve(engagement_id, d).await.is_ok() => {}, _ => vault_ok = false } }
         let traceable = vault_ok && verify_snapshot_revision(snapshot, obs, &db, Some(*rev));
         confirmed.push(serde_json::json!({
             "claim_id": cid, "requirement_id": rid, "evidence": obs, "reviewer": reviewer,
@@ -165,6 +166,21 @@ pub async fn build_report(pool: &PgPool, engagement_id: Uuid) -> Result<serde_js
         "coverage": coverage.iter().map(|(r,s,why)| serde_json::json!({"requirement_id": r, "status": s, "reason": why})).collect::<Vec<_>>(),
         "limitations": "Black-box observed behavior only; no code-level root cause without supporting material (§5.3). Unassessed/excluded items disclosed, not implied tested."
     }))
+}
+
+/// Protected evidence publication (Phase 4): audiences without ExportSarif
+/// privilege receive the report structure with evidence identifiers and
+/// reviewer identity removed — counts and dispositions remain for triage.
+pub fn redact_report(mut report: serde_json::Value, role: Role) -> serde_json::Value {
+    if crate::auth::permitted(role, crate::auth::Action::ExportSarif) { return report; }
+    if let Some(findings) = report["confirmed_findings"].as_array_mut() {
+        for f in findings {
+            f["evidence"] = serde_json::json!([]);
+            f["reviewer"] = serde_json::json!("[redacted]");
+            f["snapshot_hash"] = serde_json::json!("[redacted]");
+        }
+    }
+    report
 }
 
 #[cfg(test)]
@@ -181,6 +197,15 @@ mod tests {
         tampered["observations"][0]["digest"] = serde_json::json!("0".repeat(64));
         assert!(!verify_snapshot(&tampered, &[oid], &db));
         assert!(!verify_snapshot_revision(&snap, &[oid], &db, Some(99)), "stale revision must not verify");
+    }
+    #[test]
+    fn report_redaction_by_audience() {
+        let report = serde_json::json!({"confirmed_findings": [{"claim_id": "c", "evidence": ["o1"], "reviewer": "rev-1", "snapshot_hash": "abc"}]});
+        let redacted = redact_report(report.clone(), Role::AiService);
+        assert_eq!(redacted["confirmed_findings"][0]["evidence"], serde_json::json!([]));
+        assert_eq!(redacted["confirmed_findings"][0]["reviewer"], "[redacted]");
+        let full = redact_report(report, Role::IndependentReviewer);
+        assert_eq!(full["confirmed_findings"][0]["reviewer"], "rev-1");
     }
 }
 

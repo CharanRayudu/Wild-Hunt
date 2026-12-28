@@ -9,7 +9,7 @@ done
 export DATABASE_URL_TEST="${DATABASE_URL_TEST:-postgres://horse:horse-pilot-only@127.0.0.1:5433/horse}"
 out="$(cargo test --workspace 2>&1)"
 echo "$out"
-for gate in phases_1_to_3_integration security_controls_regression; do
+for gate in phases_1_to_3_integration security_controls_regression s3_adapter_against_mock_s3; do
   grep -q "$gate ... ok" <<<"$out" || { echo "acceptance: mandatory gate '$gate' did not pass" >&2; exit 1; }
 done
 echo "ACCEPTANCE: all mandatory gates ran and passed."

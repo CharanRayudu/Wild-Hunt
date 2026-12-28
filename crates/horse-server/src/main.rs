@@ -1,11 +1,11 @@
 //! HORSE server — Rust/Tokio/Axum modular monolith (spec §11, Table 15).
 //! Usage: horse-server serve [--port 8000]   (DATABASE_URL must point at PostgreSQL)
-use horse_server::{api, auth};
+use horse_server::{api, auth, telemetry};
 use sqlx::postgres::PgPoolOptions;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt().with_env_filter("horse=info").init();
+    let _otel_provider = telemetry::init();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) != Some("serve") {
         eprintln!("usage: horse-server serve [--port 8000]");
@@ -17,6 +17,11 @@ async fn main() {
     let pool = PgPoolOptions::new().max_connections(5).connect(&url).await.expect("connect PostgreSQL");
     sqlx::migrate!("../../migrations").run(&pool).await.expect("run migrations");
     let auth_cfg = auth::load_from_env();
+    let production = std::env::var("HORSE_ENV").map(|v| v == "production").unwrap_or(false);
+    if let Err(e) = auth::validate_config(&auth_cfg, production) {
+        eprintln!("production auth configuration invalid: {e}");
+        std::process::exit(2);
+    }
     if auth_cfg.principals.is_empty() && !auth_cfg.allow_header_auth {
         tracing::warn!("fail-closed: no HORSE_PRINCIPALS_JSON and HORSE_ALLOW_HEADER_AUTH != 1: all authenticated endpoints will deny (health remains public)");
     }

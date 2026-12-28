@@ -38,6 +38,12 @@ services:
       RUST_LOG: horse=info
     volumes: ["horsevault:/data/vault"]
     ports: ["8000:8000"]
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    mem_limit: 512m
+    cpus: 1.0
     depends_on:
       postgres:
         condition: service_healthy

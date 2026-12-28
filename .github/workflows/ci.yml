@@ -1,0 +1,45 @@
+name: HORSE CI acceptance
+
+on:
+  push:
+    branches: [main, horse-pilot]
+  pull_request:
+
+jobs:
+  backend-acceptance:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: horse
+          POSTGRES_USER: horse
+          POSTGRES_PASSWORD: horse-ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U horse" --health-interval 5s
+          --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL_TEST: postgres://horse:horse-ci-only@127.0.0.1:5432/horse
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Mandatory gates (unit + integration + security regression)
+        run: |
+          cargo test --workspace
+          # A mandatory gate that did not run is a failure, never a pass.
+          cargo test -p horse-server --test integration_phases -- --nocapture 2>&1 | tee /tmp/it.log
+          grep -q "phases_1_to_3_integration ... ok" /tmp/it.log
+          grep -q "security_controls_regression ... ok" /tmp/it.log
+          grep -q "s3_adapter_against_mock_s3 ... ok" /tmp/it.log
+
+  webui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+      - run: cd webui && npm ci && npm run build

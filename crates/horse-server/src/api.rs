@@ -23,6 +23,11 @@ async fn guard(state: &AppState, engagement_id: Uuid, actor: &str, role: Role) -
 }
 fn unavailable(e: sqlx::Error) -> HorseError { HorseError::Unavailable(e.to_string()) }
 
+/// Least-privilege gate (Phase 4): central permission matrix in auth.rs.
+fn require(role: Role, action: auth_mod::Action) -> Result<()> {
+    if auth_mod::permitted(role, action) { Ok(()) } else { Err(HorseError::Denied(format!("role {} may not {action:?}", role.as_str()))) }
+}
+
 #[derive(Deserialize)] pub struct EngagementIn { fixture_id: String }
 #[derive(Deserialize)] pub struct ScopeIn { name: String, disposition: String, reason: Option<String> }
 #[derive(Deserialize)] pub struct RequirementIn { req_code: String, applicability: Option<String> }
@@ -39,7 +44,7 @@ async fn get_plan(State(s): State<AppState>, Path(id): Path<Uuid>, headers: Head
     Ok(Json(serde_json::json!({"engagement_id": id, "steps": plan})))
 }
 async fn run_automation(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<AutomationIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::RunAutomation)?; guard(&s, id, &a, r).await?;
     Ok(Json(automation::run_automation(&s.pool, &a, r, id, b.profile_ref.as_deref().unwrap_or("pilot-suite-1")).await?))
 }
 async fn get_clusters(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
@@ -55,7 +60,7 @@ async fn create_engagement(State(s): State<AppState>, headers: HeaderMap, Json(b
     Ok(Json(policy::create_engagement(&s.pool, &a, r, &b.fixture_id).await?))
 }
 async fn set_scope(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<ScopeIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::SetScope)?; guard(&s, id, &a, r).await?;
     Ok(Json(policy::set_scope(&s.pool, &a, r, id, &b.name, &b.disposition, b.reason.as_deref()).await?))
 }
 async fn get_scope(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
@@ -71,7 +76,7 @@ async fn get_status(State(s): State<AppState>, Path(id): Path<Uuid>, headers: He
     Ok(Json(serde_json::json!({"engagement_id": id, "observations": n.0})))
 }
 async fn add_requirement(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<RequirementIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::AddRequirement)?; guard(&s, id, &a, r).await?;
     let rid = Uuid::new_v4();
     sqlx::query("INSERT INTO requirements(id,engagement_id,req_code,applicability) VALUES ($1,$2,$3,$4)")
         .bind(rid).bind(id).bind(&b.req_code).bind(b.applicability.as_deref().unwrap_or("applicable"))
@@ -81,12 +86,12 @@ async fn add_requirement(State(s): State<AppState>, Path(id): Path<Uuid>, header
     Ok(Json(serde_json::json!({"id": rid, "req_code": b.req_code})))
 }
 async fn intake_observation(State(s): State<AppState>, headers: HeaderMap, Json(b): Json<ObservationIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&s, &headers)?; guard(&s, b.engagement_id, &a, r).await?;
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::IntakeObservation)?; guard(&s, b.engagement_id, &a, r).await?;
     Ok(Json(services::intake_observation(&s.pool, &a, r, b.engagement_id, &b.source_id, b.content.as_bytes(),
         b.fixture_revision.as_deref(), b.suite_version.as_deref(), b.summary.as_deref()).await?))
 }
 async fn submit_claim(State(s): State<AppState>, headers: HeaderMap, Json(b): Json<ClaimIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&s, &headers)?; guard(&s, b.engagement_id, &a, r).await?;
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::SubmitClaim)?; guard(&s, b.engagement_id, &a, r).await?;
     Ok(Json(services::submit_claim(&s.pool, &a, r, b.engagement_id, b.requirement_id, &b.observation_ids,
         b.uncertainty.as_deref(), b.alternative_explanation.as_deref(), b.model_version.as_deref()).await?))
 }
@@ -95,11 +100,11 @@ async fn review_claim(State(s): State<AppState>, Path(id): Path<Uuid>, headers: 
     let eng: Option<(Uuid,)> = sqlx::query_as("SELECT engagement_id FROM claims WHERE id=$1").bind(id)
         .fetch_optional(&s.pool).await.map_err(unavailable)?;
     let (eng_id,) = eng.ok_or_else(|| HorseError::NotFound("unknown claim".into()))?;
-    guard(&s, eng_id, &a, r).await?;
+    require(r, auth_mod::Action::ReviewClaim)?; guard(&s, eng_id, &a, r).await?;
     Ok(Json(services::review_claim(&s.pool, &a, r, id, &b.decision, b.rationale.as_deref()).await?))
 }
 async fn set_coverage(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<CoverageIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::SetCoverage)?; guard(&s, id, &a, r).await?;
     sqlx::query("INSERT INTO coverage(id,engagement_id,requirement_id,scope_item,status,reason) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (engagement_id,requirement_id) DO UPDATE SET status=EXCLUDED.status, reason=EXCLUDED.reason")
         .bind(Uuid::new_v4()).bind(id).bind(b.requirement_id).bind(&b.scope_item).bind(&b.status).bind(&b.reason)
         .execute(&s.pool).await.map_err(unavailable)?;
@@ -107,29 +112,31 @@ async fn set_coverage(State(s): State<AppState>, Path(id): Path<Uuid>, headers: 
 }
 async fn get_report(State(s): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<ReportQuery>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
+    if q.format.as_deref() == Some("sarif") { require(r, auth_mod::Action::ExportSarif)?; }
     let report = services::build_report(&s.pool, id).await?;
-    Ok(Json(if q.format.as_deref() == Some("sarif") { services::to_sarif(&report) } else { report }))
+    Ok(Json(if q.format.as_deref() == Some("sarif") { services::to_sarif(&report) } else { services::redact_report(report, r) }))
 }
 async fn stop_engagement(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&s, &headers)?;
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::Stop)?;
     Ok(Json(policy::stop(&s.pool, &a, r, id).await?))
 }
 #[derive(Deserialize)] pub struct MemberIn { actor: String, engagement_role: String }
 #[derive(Deserialize)] pub struct ArtifactQuery { engagement_id: Uuid }
 
 async fn add_member(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<MemberIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&s, &headers)?;
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::ManageMembers)?;
     Ok(Json(policy::add_member(&s.pool, &a, r, id, &b.actor, &b.engagement_role).await?))
 }
 async fn get_artifact(State(s): State<AppState>, Path(oid): Path<Uuid>, Query(q): Query<ArtifactQuery>, headers: HeaderMap) -> Result<axum::response::Response> {
     use axum::response::IntoResponse;
     let (a, r) = auth(&s, &headers)?;
     guard(&s, q.engagement_id, &a, r).await?;
-    if !matches!(r, Role::IndependentReviewer | Role::Operator | Role::Supervisor | Role::SecurityArchitect | Role::ApplicationOwner) {
-        return Err(HorseError::Denied("role may not retrieve artifacts".into()));
-    }
+    require(r, auth_mod::Action::RetrieveArtifact)?;
     let bytes = services::get_artifact(&s.pool, q.engagement_id, oid).await?;
-    Ok(([(axum::http::header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+    // Protected publication (Phase 4): evidence bytes are never cacheable.
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+         (axum::http::header::CACHE_CONTROL, "no-store"),
+         (axum::http::header::HeaderName::from_static("x-content-type-options"), "nosniff")], bytes).into_response())
 }
 async fn get_redacted(State(s): State<AppState>, Path(oid): Path<Uuid>, Query(q): Query<ArtifactQuery>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?;
