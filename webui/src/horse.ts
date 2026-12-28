@@ -1,0 +1,47 @@
+// HORSE WebUI (§15: accessible evidence comparison, role-aware navigation,
+// dashboard, multi-user review, export). Shares the canonical Rust API —
+// the UI is replaceable and is NOT a security boundary.
+const API = import.meta.env.VITE_HORSE_API ?? "http://127.0.0.1:8000";
+
+export interface Report {
+  engagement_id: string;
+  confirmed_findings: { claim_id: string; requirement_id: string; evidence: string[]; reviewer: string; traceable: boolean }[];
+  coverage: { requirement_id: string; status: string; reason: string | null }[];
+  limitations: string;
+}
+
+const headers = (role: string) => ({
+  "Content-Type": "application/json",
+  "X-HORSE-Actor": "webui-operator",
+  "X-HORSE-Role": role,
+});
+
+export async function getReport(engagementId: string, format: "json" | "sarif" = "json"): Promise<Report> {
+  const r = await fetch(`${API}/reports/${engagementId}?format=${format}`, { headers: headers("operator") });
+  if (!r.ok) throw new Error(`report failed: ${r.status}`);
+  return r.json();
+}
+
+export async function getStatus(engagementId: string) {
+  const r = await fetch(`${API}/engagements/${engagementId}/status`, { headers: headers("operator") });
+  if (!r.ok) throw new Error(`status failed: ${r.status}`);
+  return r.json();
+}
+
+/** Independent adjudication — server enforces independent_reviewer role (Table 7/8). */
+export async function reviewClaim(claimId: string, decision: "confirmed" | "rejected" | "inconclusive", rationale: string) {
+  const r = await fetch(`${API}/claims/${claimId}/reviews`, {
+    method: "POST", headers: headers("independent_reviewer"),
+    body: JSON.stringify({ decision, rationale }),
+  });
+  if (!r.ok) throw new Error(`review failed: ${r.status} (denied/invalid/conflict are distinct, §14)`);
+  return r.json();
+}
+
+export async function stopEngagement(engagementId: string) {
+  const r = await fetch(`${API}/engagements/${engagementId}/stop`, {
+    method: "POST", headers: headers("supervisor"),
+  });
+  if (!r.ok) throw new Error(`stop failed: ${r.status}`);
+  return r.json();
+}

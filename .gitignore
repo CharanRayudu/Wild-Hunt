@@ -1,0 +1,12 @@
+/target
+/webui/node_modules
+/webui/dist
+/.pytest_cache
+/.pytest-tmp*
+__pycache__/
+*.db
+/vault
+# Local-only inputs, not part of the HORSE product repo
+/skills/
+HORSE_Consolidated_Architecture_and_Engineering_Plan_v1.0.docx
+.env

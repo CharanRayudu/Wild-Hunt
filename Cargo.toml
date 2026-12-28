@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["crates/horse-server", "crates/horse-tui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "HORSE — human-on-the-loop black-box security assurance platform (pilot per HORSE Consolidated Architecture v1.0)"

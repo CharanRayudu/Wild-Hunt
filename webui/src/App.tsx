@@ -1,0 +1,50 @@
+import { useState } from "react";
+import { getReport, getStatus, type Report } from "./horse";
+
+// HORSE oversight WebUI (§15/Table 19): engagement overview, scope ledger,
+// evidence browser, review workbench, status & audit, reports.
+export default function App() {
+  const [engagementId, setEngagementId] = useState("");
+  const [report, setReport] = useState<Report | null>(null);
+  const [status, setStatus] = useState<string>("");
+  const [error, setError] = useState<string>("");
+
+  async function load() {
+    setError("");
+    try {
+      setReport(await getReport(engagementId));
+      setStatus(JSON.stringify(await getStatus(engagementId)));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  return (
+    <main style={{ fontFamily: "system-ui", margin: "2rem auto", maxWidth: 880 }}>
+      <h1>HORSE — Security Assurance Console</h1>
+      <p>Human-on-the-loop black-box assurance. Unreviewed claims are not findings;
+         only an independent reviewer confirms (§4.1/§5).</p>
+      <label>
+        Engagement ID{" "}
+        <input value={engagementId} onChange={(e) => setEngagementId(e.target.value)} size={40} />
+      </label>{" "}
+      <button onClick={load}>Load status &amp; report</button>
+      {error && <p role="alert" style={{ color: "crimson" }}>{error}</p>}
+      {status && (<section><h2>Engagement status</h2><pre>{status}</pre></section>)}
+      {report && (
+        <section>
+          <h2>Confirmed findings ({report.confirmed_findings.length})</h2>
+          <ul>{report.confirmed_findings.map((f) => (
+            <li key={f.claim_id}>{f.requirement_id} — claim {f.claim_id}, reviewer {f.reviewer},
+              evidence {f.evidence.join(", ")}, traceable: {String(f.traceable)}</li>))}
+          </ul>
+          <h2>Coverage ledger (unknown/excluded stay visible)</h2>
+          <ul>{report.coverage.map((c) => (
+            <li key={c.requirement_id}>{c.requirement_id}: {c.status}{c.reason ? ` — ${c.reason}` : ""}</li>))}
+          </ul>
+          <p><em>{report.limitations}</em></p>
+        </section>
+      )}
+    </main>
+  );
+}
