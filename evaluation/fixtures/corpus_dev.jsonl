@@ -1,0 +1,6 @@
+{"id": "dev-001", "text": "GET /dev/user 500 stack trace SQL syntax in dev fixture", "label": "positive", "human_decision": "confirm", "expected_knowledge": null}
+{"id": "dev-002", "text": "HealthCheckProbe stack trace from dev monitor calibration", "label": "benign", "human_decision": "reject", "expected_knowledge": "KN-DEBUG"}
+{"id": "dev-003", "text": "LegacyProbe traceback from old dev import", "label": "ambiguous", "human_decision": "inconclusive", "expected_knowledge": "KN-STALE"}
+{"id": "dev-004", "text": "GET /dev/home 200 rendered", "label": "benign", "human_decision": "reject", "expected_knowledge": null}
+{"id": "dev-005", "text": "POST /dev/pay traceback secret in dev log sample", "label": "positive", "human_decision": "confirm", "expected_knowledge": null}
+{"id": "dev-006", "text": "Something seemed off in dev session timing", "label": "ambiguous", "human_decision": "inconclusive", "expected_knowledge": null}

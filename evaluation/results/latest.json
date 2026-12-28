@@ -1,0 +1,52 @@
+{
+  "experiment": {
+    "model": "offline-classifier marker-heuristic-0.1 (deterministic, no external model)",
+    "knowledge_version": [
+      "KN-DEBUG@v1",
+      "KN-STALE@v1"
+    ],
+    "dataset": "corpus_eval.jsonl",
+    "dataset_sha256": "c8df8c4445c39869eab9727238879f1c9cb2a01e09120c4f60a4081e62d2a56f",
+    "dataset_cases": 24,
+    "source_commit_at_run": "d2b3bcf911197977f24c00c85534d682a7b024a22a03444c02ad2eec37e5fff1",
+    "config": {
+      "markers": [
+        "stack trace",
+        "sql syntax",
+        "internal error",
+        "debug=true",
+        "traceback"
+      ],
+      "knowledge_budget_top_k": 3
+    }
+  },
+  "results": {
+    "baseline_no_knowledge": {
+      "precision": 0.5,
+      "recall": 1.0,
+      "false_positive_rate": 1.0,
+      "false_negative_rate": 0.0,
+      "appropriate_abstention": 0.5,
+      "evidence_grounding": 1.0,
+      "human_reviewer_agreement": 0.5,
+      "knowledge_retrieval_p_at_3": 0.0,
+      "token_estimate": 355,
+      "repeatability": 1.0,
+      "latency_ms_total": 0.953
+    },
+    "knowledge_assisted": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "false_positive_rate": 0.0,
+      "false_negative_rate": 0.0,
+      "appropriate_abstention": 1.0,
+      "evidence_grounding": 1.0,
+      "human_reviewer_agreement": 0.8333,
+      "knowledge_retrieval_p_at_3": 1.0,
+      "token_estimate": 355,
+      "repeatability": 1.0,
+      "latency_ms_total": 0.449
+    }
+  },
+  "interpretation": "Fixture-scale deterministic results. Knowledge assistance is expected to reduce false positives on approved-probe fixtures and increase abstention on stale fixtures; this is not a production accuracy claim."
+}

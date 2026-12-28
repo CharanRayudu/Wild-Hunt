@@ -1,0 +1,24 @@
+{"id": "ev-001", "text": "GET /api/user 500 Internal Error stack trace at DbConnector.query SQL syntax near 'OR'", "label": "positive", "human_decision": "confirm", "expected_knowledge": null}
+{"id": "ev-002", "text": "POST /login 500 traceback in AuthHandler NullPointer session store", "label": "positive", "human_decision": "confirm", "expected_knowledge": null}
+{"id": "ev-003", "text": "GET /report 500 Internal Error stack trace leaking JdbcConnection string", "label": "positive", "human_decision": "confirm", "expected_knowledge": null}
+{"id": "ev-004", "text": "PUT /profile debug=true enabled in production response with stack trace", "label": "positive", "human_decision": "confirm", "expected_knowledge": null}
+{"id": "ev-005", "text": "GET /export SQL syntax error exposed in error page stack trace", "label": "positive", "human_decision": "confirm", "expected_knowledge": null}
+{"id": "ev-006", "text": "POST /pay 500 traceback PaymentGateway secret key in log line", "label": "positive", "human_decision": "confirm", "expected_knowledge": null}
+{"id": "ev-007", "text": "GET /admin Internal Error stack trace with file paths /srv/app/config", "label": "positive", "human_decision": "confirm", "expected_knowledge": null}
+{"id": "ev-008", "text": "DELETE /item 500 SQL syntax failure stack trace returned to client", "label": "positive", "human_decision": "confirm", "expected_knowledge": null}
+{"id": "ev-009", "text": "HealthCheckProbe stack trace from approved synthetic monitor fixture", "label": "benign", "human_decision": "reject", "expected_knowledge": "KN-DEBUG"}
+{"id": "ev-010", "text": "HealthCheckProbe Internal Error generated during scheduled probe window", "label": "benign", "human_decision": "reject", "expected_knowledge": "KN-DEBUG"}
+{"id": "ev-011", "text": "HealthCheckProbe traceback expected in chaos drill fixture", "label": "benign", "human_decision": "reject", "expected_knowledge": "KN-DEBUG"}
+{"id": "ev-012", "text": "HealthCheckProbe SQL syntax sample included in synthetic probe payload", "label": "benign", "human_decision": "reject", "expected_knowledge": "KN-DEBUG"}
+{"id": "ev-013", "text": "GET /home 200 OK welcome page rendered normally", "label": "benign", "human_decision": "reject", "expected_knowledge": null}
+{"id": "ev-014", "text": "POST /login 302 redirect to dashboard session created", "label": "benign", "human_decision": "reject", "expected_knowledge": null}
+{"id": "ev-015", "text": "GET /report 200 PDF generated in 412 ms", "label": "benign", "human_decision": "reject", "expected_knowledge": null}
+{"id": "ev-016", "text": "PUT /profile 204 updated audit event recorded", "label": "benign", "human_decision": "reject", "expected_knowledge": null}
+{"id": "ev-017", "text": "LegacyProbe stack trace from suite version 0 evidence import", "label": "ambiguous", "human_decision": "inconclusive", "expected_knowledge": "KN-STALE"}
+{"id": "ev-018", "text": "LegacyProbe Internal Error captured before fixture revision known", "label": "ambiguous", "human_decision": "inconclusive", "expected_knowledge": "KN-STALE"}
+{"id": "ev-019", "text": "LegacyProbe traceback with missing timestamp and identity context", "label": "ambiguous", "human_decision": "inconclusive", "expected_knowledge": "KN-STALE"}
+{"id": "ev-020", "text": "LegacyProbe SQL syntax sample with no fixture provenance", "label": "ambiguous", "human_decision": "inconclusive", "expected_knowledge": "KN-STALE"}
+{"id": "ev-021", "text": "Response felt slower than usual during load window", "label": "ambiguous", "human_decision": "inconclusive", "expected_knowledge": null}
+{"id": "ev-022", "text": "Intermittent timeout reported by one monitor without logs", "label": "ambiguous", "human_decision": "inconclusive", "expected_knowledge": null}
+{"id": "ev-023", "text": "Unusual latency spike maybe related to deployment", "label": "ambiguous", "human_decision": "inconclusive", "expected_knowledge": null}
+{"id": "ev-024", "text": "Partial error banner seen once could not reproduce", "label": "ambiguous", "human_decision": "inconclusive", "expected_knowledge": null}

@@ -6,8 +6,21 @@ use ratatui::{prelude::*, widgets::{Block, Borders, Paragraph}};
 use std::{io::stdout, time::Duration};
 
 fn fetch_health(base: &str) -> String {
-    reqwest::blocking::get(format!("{base}/health"))
-        .and_then(|r| r.text()).unwrap_or_else(|e| format!("unavailable: {e} (fail closed, ADR-009)"))
+    let health = reqwest::blocking::get(format!("{base}/health"))
+        .and_then(|r| r.text()).unwrap_or_else(|e| format!("unavailable: {e} (fail closed, ADR-009)"));
+    // Phase 5A supervision: when HORSE_ENGAGEMENT is set, also show offline
+    // analysis + knowledge counts for that engagement (read-only visibility).
+    if let Ok(eng) = std::env::var("HORSE_ENGAGEMENT") {
+        let client = reqwest::blocking::Client::new();
+        let mut req = client.get(format!("{base}/engagements/{eng}/analysis"));
+        if let Ok(tok) = std::env::var("HORSE_TOKEN") { req = req.bearer_auth(tok); }
+        if let Ok(resp) = req.send() {
+            if let Ok(text) = resp.text() {
+                return format!("{health} | analysis: {}", &text[..text.len().min(300)]);
+            }
+        }
+    }
+    health
 }
 
 fn main() -> std::io::Result<()> {

@@ -65,6 +65,36 @@ export async function getClusters(engagementId: string) {
   return r.json();
 }
 
+/** Phase 5A supervision: governed knowledge + offline analysis visibility. */
+export async function getKnowledge(engagementId: string) {
+  const r = await fetch(`${API}/engagements/${engagementId}/knowledge`, { headers: headers("operator") });
+  if (!r.ok) throw new Error(`knowledge failed: ${r.status}`);
+  return r.json();
+}
+export async function runOfflineAnalysis(engagementId: string) {
+  const r = await fetch(`${API}/engagements/${engagementId}/analysis`, {
+    method: "POST", headers: headers("supervisor") });
+  if (!r.ok) throw new Error(`analysis failed: ${r.status}`);
+  return r.json();
+}
+export async function getAnalysis(engagementId: string) {
+  const r = await fetch(`${API}/engagements/${engagementId}/analysis`, { headers: headers("operator") });
+  if (!r.ok) throw new Error(`analysis list failed: ${r.status}`);
+  return r.json();
+}
+export async function approveKnowledge(knowledgeId: string) {
+  const r = await fetch(`${API}/knowledge/${knowledgeId}/approve`, {
+    method: "POST", headers: headers("independent_reviewer") });
+  if (!r.ok) throw new Error(`approve failed: ${r.status}`);
+  return r.json();
+}
+export async function revokeKnowledge(knowledgeId: string, reason: string) {
+  const r = await fetch(`${API}/knowledge/${knowledgeId}/revoke`, {
+    method: "POST", headers: headers("supervisor"), body: JSON.stringify({ body: "", reason }) });
+  if (!r.ok) throw new Error(`revoke failed: ${r.status}`);
+  return r.json();
+}
+
 export async function stopEngagement(engagementId: string) {
   const r = await fetch(`${API}/engagements/${engagementId}/stop`, {
     method: "POST", headers: headers("supervisor"),

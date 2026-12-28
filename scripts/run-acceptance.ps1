@@ -34,7 +34,7 @@ $code = $LASTEXITCODE
 $lines | ForEach-Object { Write-Output $_ }
 if ($code -ne 0) { Write-Error "acceptance: cargo test failed"; exit 1 }
 $joined = $lines -join "`n"
-foreach ($gate in @("phases_1_to_3_integration", "security_controls_regression", "s3_adapter_against_mock_s3", "evidence_publication_gate", "concurrent_lifecycle_consistency", "s3_real_server_integration")) {
+foreach ($gate in @("phases_1_to_3_integration", "security_controls_regression", "s3_adapter_against_mock_s3", "evidence_publication_gate", "concurrent_lifecycle_consistency", "s3_real_server_integration", "knowledge_governance")) {
   if ($joined -notmatch "$gate \.\.\. ok") {
     Write-Error "acceptance: mandatory gate '$gate' did not pass (skipped/missing counts as failure)"
     exit 1

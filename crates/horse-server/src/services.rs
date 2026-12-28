@@ -166,7 +166,9 @@ pub async fn build_report(pool: &PgPool, engagement_id: Uuid) -> Result<serde_js
     let coverage: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
         "SELECT requirement_id,status,reason FROM coverage WHERE engagement_id=$1")
         .bind(engagement_id).fetch_all(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    let incomplete_coverage = coverage.iter().any(|(_, s, _)| s == "not_assessed");
     Ok(serde_json::json!({
+        "assessment_status": if !withheld.is_empty() { "withheld_evidence" } else if incomplete_coverage { "incomplete_coverage" } else { "complete" },
         "publication": if withheld.is_empty() { "publishable" } else { "blocked_withheld_findings" },
         "engagement_id": engagement_id, "confirmed_findings": confirmed,
         "withheld_findings": withheld.iter().map(|f| serde_json::json!({

@@ -65,7 +65,7 @@ pub fn load_from_env() -> AuthConfig {
 /// Handlers must consult this in addition to engagement membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action { ReadEngagement, ManageMembers, SetScope, AddRequirement, IntakeObservation,
-                  SubmitClaim, ReviewClaim, SetCoverage, RunAutomation, Stop, ReadAudit, RetrieveArtifact, ExportSarif }
+                  SubmitClaim, ReviewClaim, SetCoverage, RunAutomation, Stop, ReadAudit, RetrieveArtifact, ExportSarif, ProposeKnowledge, ApproveKnowledge, RevokeKnowledge, RunAnalysis, ReadKnowledge }
 
 pub fn permitted(role: Role, action: Action) -> bool {
     use Role::*;
@@ -83,6 +83,11 @@ pub fn permitted(role: Role, action: Action) -> bool {
         Action::ReadAudit => matches!(role, SecurityArchitect | Supervisor),
         Action::RetrieveArtifact => matches!(role, IndependentReviewer | Operator | Supervisor | SecurityArchitect | ApplicationOwner),
         Action::ExportSarif => matches!(role, SecurityArchitect | Supervisor | IndependentReviewer | ApplicationOwner),
+        Action::ProposeKnowledge => matches!(role, IndependentReviewer | SecurityArchitect | ApplicationOwner | AiService | Supervisor),
+        Action::ApproveKnowledge => matches!(role, IndependentReviewer | SecurityArchitect),
+        Action::RevokeKnowledge => matches!(role, IndependentReviewer | SecurityArchitect | Supervisor),
+        Action::RunAnalysis => matches!(role, AiService | Operator | Supervisor),
+        Action::ReadKnowledge => true,
     }
 }
 

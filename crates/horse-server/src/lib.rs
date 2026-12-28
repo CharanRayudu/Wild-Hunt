@@ -1,6 +1,7 @@
 pub mod api;
 pub mod auth;
 pub mod automation;
+pub mod knowledge;
 pub mod error;
 pub mod models;
 pub mod policy;

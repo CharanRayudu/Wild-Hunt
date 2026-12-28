@@ -5,7 +5,7 @@ use axum::{extract::{Path, Query, State}, http::HeaderMap, routing::{get, post},
 use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
-use crate::{auth as auth_mod, automation, error::{HorseError, Result}, models::Role, policy, services};
+use crate::{auth as auth_mod, automation, error::{HorseError, Result}, knowledge, models::Role, policy, services};
 
 #[derive(Clone)]
 pub struct AppState { pub pool: PgPool, pub auth: auth_mod::AuthConfig }
@@ -120,6 +120,44 @@ async fn stop_engagement(State(s): State<AppState>, Path(id): Path<Uuid>, header
     let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::Stop)?;
     Ok(Json(policy::stop(&s.pool, &a, r, id).await?))
 }
+#[derive(Deserialize)] pub struct KnowledgeIn { title: String, body: String, provenance_type: String, source_refs: Vec<Uuid> }
+#[derive(Deserialize)] pub struct KnowledgeCorrectIn { body: String, reason: String }
+#[derive(Deserialize)] pub struct KnowledgeQuery { query: Option<String>, budget: Option<usize> }
+
+async fn propose_knowledge(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<KnowledgeIn>) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::ProposeKnowledge)?; guard(&s, id, &a, r).await?;
+    Ok(Json(knowledge::propose_knowledge(&s.pool, &a, r, id, &b.title, &b.body, &b.provenance_type, &b.source_refs).await?))
+}
+async fn approve_knowledge(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::ApproveKnowledge)?;
+    Ok(Json(knowledge::approve_knowledge(&s.pool, &a, r, id).await?))
+}
+async fn revoke_knowledge(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<KnowledgeCorrectIn>) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::RevokeKnowledge)?;
+    Ok(Json(knowledge::revoke_knowledge(&s.pool, &a, r, id, &b.reason).await?))
+}
+async fn correct_knowledge(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<KnowledgeCorrectIn>) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::ProposeKnowledge)?;
+    Ok(Json(knowledge::correct_knowledge(&s.pool, &a, r, id, &b.body, &b.reason).await?))
+}
+async fn list_knowledge(State(s): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<KnowledgeQuery>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
+    Ok(Json(serde_json::json!(knowledge::retrieve_knowledge(&s.pool, id, q.query.as_deref().unwrap_or(""), q.budget.unwrap_or(4000)).await?)))
+}
+async fn run_analysis(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::RunAnalysis)?; guard(&s, id, &a, r).await?;
+    Ok(Json(knowledge::run_offline_analysis(&s.pool, &a, r, id).await?))
+}
+async fn list_analysis(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
+    let runs: Vec<(Uuid, String, i32, i32, serde_json::Value)> = sqlx::query_as(
+        "SELECT id, model_name, token_estimate, latency_ms, knowledge_ids FROM analysis_runs WHERE engagement_id=$1 ORDER BY created_at DESC LIMIT 20")
+        .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
+    let interps: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
+        "SELECT id, observation_id, interpretation, status FROM interpretations WHERE engagement_id=$1 ORDER BY created_at DESC LIMIT 50")
+        .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
+    Ok(Json(serde_json::json!({"runs": runs, "interpretations": interps})))
+}
 #[derive(Deserialize)] pub struct MemberIn { actor: String, engagement_role: String }
 #[derive(Deserialize)] pub struct ArtifactQuery { engagement_id: Uuid }
 
@@ -178,6 +216,11 @@ pub fn router(pool: PgPool, auth_cfg: auth_mod::AuthConfig) -> Router {
         .route("/engagements/{id}/members", post(add_member))
         .route("/observations/{id}/artifact", get(get_artifact))
         .route("/observations/{id}/redacted", get(get_redacted))
+        .route("/engagements/{id}/knowledge", post(propose_knowledge).get(list_knowledge))
+        .route("/knowledge/{id}/approve", post(approve_knowledge))
+        .route("/knowledge/{id}/revoke", post(revoke_knowledge))
+        .route("/knowledge/{id}/correct", post(correct_knowledge))
+        .route("/engagements/{id}/analysis", post(run_analysis).get(list_analysis))
         .with_state(AppState { pool, auth: auth_cfg })
 }
 
