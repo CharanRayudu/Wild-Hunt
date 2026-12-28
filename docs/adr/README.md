@@ -116,3 +116,4 @@ independently tested / deferred / failed.
 
 Nothing in 5A regresses the Phase 1-4.1 gates; all remain mandatory in
 `scripts/run-acceptance.*` and CI, now including `knowledge_governance`.
+CI evidence: GitHub Actions run 52359031042 on `main` (commit d6d0d45) passed: backend-acceptance including all mandatory gates and the offline evaluation step, plus webui.
