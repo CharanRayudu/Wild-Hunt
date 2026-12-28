@@ -66,9 +66,12 @@ pub async fn run_automation(pool: &PgPool, actor: &str, role: Role, engagement_i
 
     let plan = build_plan(pool, engagement_id).await?;
     let run_id = Uuid::new_v4();
+    // Run creation + audit commit atomically (closure).
+    let mut tx = pool.begin().await.map_err(unavailable)?;
     sqlx::query("INSERT INTO runs(id,engagement_id,profile_ref,status) VALUES ($1,$2,$3,'running')")
-        .bind(run_id).bind(engagement_id).bind(profile_ref).execute(pool).await.map_err(unavailable)?;
-    policy::audit(pool, actor, role.as_str(), "automation_run_start", &run_id.to_string(), "accepted").await?;
+        .bind(run_id).bind(engagement_id).bind(profile_ref).execute(&mut *tx).await.map_err(unavailable)?;
+    policy::audit_tx(&mut tx, actor, role.as_str(), "automation_run_start", &run_id.to_string(), "accepted").await?;
+    tx.commit().await.map_err(unavailable)?;
 
     let mut claims_filed = 0usize;
     let mut steps_done = 0usize;
@@ -92,11 +95,20 @@ pub async fn run_automation(pool: &PgPool, actor: &str, role: Role, engagement_i
         }
         steps_done += 1;
     }
-    // Incomplete when the plan was empty or no evidence supported any step — disclosed, not hidden.
-    let final_status = if plan.is_empty() || claims_filed == 0 { "incomplete" } else { "completed" };
-    sqlx::query("UPDATE runs SET status=$1, ended_at=now() WHERE id=$2").bind(final_status).bind(run_id)
-        .execute(pool).await.map_err(unavailable)?;
-    policy::audit(pool, actor, role.as_str(), "automation_run_end", &run_id.to_string(), final_status).await?;
+    // Cancellation integrity (closure): final transition is guarded — if a
+    // supervisor stop landed during the run, this update must not resurrect
+    // the run to completed/incomplete. Final state + audit commit atomically.
+    let mut tx = pool.begin().await.map_err(unavailable)?;
+    let eng_status: (String,) = sqlx::query_as("SELECT status FROM engagements WHERE id=$1 FOR UPDATE")
+        .bind(engagement_id).fetch_one(&mut *tx).await.map_err(unavailable)?;
+    let planned_final = if plan.is_empty() || claims_filed == 0 { "incomplete" } else { "completed" };
+    let final_status = if eng_status.0 == "stopped" { "stopped" } else { planned_final };
+    let updated = sqlx::query("UPDATE runs SET status=$1, ended_at=now() WHERE id=$2 AND status='running'")
+        .bind(final_status).bind(run_id).execute(&mut *tx).await.map_err(unavailable)?;
+    // rows_affected == 0 means policy stop already terminated the run.
+    let final_status = if updated.rows_affected() == 0 { "stopped" } else { final_status };
+    policy::audit_tx(&mut tx, actor, role.as_str(), "automation_run_end", &run_id.to_string(), final_status).await?;
+    tx.commit().await.map_err(unavailable)?;
     Ok(serde_json::json!({"run_id": run_id, "status": final_status, "planned_steps": plan.len(),
                           "steps_processed": steps_done, "provisional_claims_filed": claims_filed,
                           "note": "provisional claims require independent review; no finding is confirmed by automation"}))

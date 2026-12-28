@@ -39,7 +39,7 @@ async fn get_plan(State(s): State<AppState>, Path(id): Path<Uuid>, headers: Head
     Ok(Json(serde_json::json!({"engagement_id": id, "steps": plan})))
 }
 async fn run_automation(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<AutomationIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&s, &headers)?;
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     Ok(Json(automation::run_automation(&s.pool, &a, r, id, b.profile_ref.as_deref().unwrap_or("pilot-suite-1")).await?))
 }
 async fn get_clusters(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
@@ -55,7 +55,7 @@ async fn create_engagement(State(s): State<AppState>, headers: HeaderMap, Json(b
     Ok(Json(policy::create_engagement(&s.pool, &a, r, &b.fixture_id).await?))
 }
 async fn set_scope(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<ScopeIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&s, &headers)?;
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     Ok(Json(policy::set_scope(&s.pool, &a, r, id, &b.name, &b.disposition, b.reason.as_deref()).await?))
 }
 async fn get_scope(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
@@ -70,7 +70,8 @@ async fn get_status(State(s): State<AppState>, Path(id): Path<Uuid>, headers: He
         .fetch_one(&s.pool).await.map_err(unavailable)?;
     Ok(Json(serde_json::json!({"engagement_id": id, "observations": n.0})))
 }
-async fn add_requirement(State(s): State<AppState>, Path(id): Path<Uuid>, Json(b): Json<RequirementIn>) -> Result<Json<serde_json::Value>> {
+async fn add_requirement(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<RequirementIn>) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     let rid = Uuid::new_v4();
     sqlx::query("INSERT INTO requirements(id,engagement_id,req_code,applicability) VALUES ($1,$2,$3,$4)")
         .bind(rid).bind(id).bind(&b.req_code).bind(b.applicability.as_deref().unwrap_or("applicable"))
@@ -80,20 +81,25 @@ async fn add_requirement(State(s): State<AppState>, Path(id): Path<Uuid>, Json(b
     Ok(Json(serde_json::json!({"id": rid, "req_code": b.req_code})))
 }
 async fn intake_observation(State(s): State<AppState>, headers: HeaderMap, Json(b): Json<ObservationIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&s, &headers)?;
+    let (a, r) = auth(&s, &headers)?; guard(&s, b.engagement_id, &a, r).await?;
     Ok(Json(services::intake_observation(&s.pool, &a, r, b.engagement_id, &b.source_id, b.content.as_bytes(),
         b.fixture_revision.as_deref(), b.suite_version.as_deref(), b.summary.as_deref()).await?))
 }
 async fn submit_claim(State(s): State<AppState>, headers: HeaderMap, Json(b): Json<ClaimIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&s, &headers)?;
+    let (a, r) = auth(&s, &headers)?; guard(&s, b.engagement_id, &a, r).await?;
     Ok(Json(services::submit_claim(&s.pool, &a, r, b.engagement_id, b.requirement_id, &b.observation_ids,
         b.uncertainty.as_deref(), b.alternative_explanation.as_deref(), b.model_version.as_deref()).await?))
 }
 async fn review_claim(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<ReviewIn>) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?;
+    let eng: Option<(Uuid,)> = sqlx::query_as("SELECT engagement_id FROM claims WHERE id=$1").bind(id)
+        .fetch_optional(&s.pool).await.map_err(unavailable)?;
+    let (eng_id,) = eng.ok_or_else(|| HorseError::NotFound("unknown claim".into()))?;
+    guard(&s, eng_id, &a, r).await?;
     Ok(Json(services::review_claim(&s.pool, &a, r, id, &b.decision, b.rationale.as_deref()).await?))
 }
-async fn set_coverage(State(s): State<AppState>, Path(id): Path<Uuid>, Json(b): Json<CoverageIn>) -> Result<Json<serde_json::Value>> {
+async fn set_coverage(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<CoverageIn>) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     sqlx::query("INSERT INTO coverage(id,engagement_id,requirement_id,scope_item,status,reason) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (engagement_id,requirement_id) DO UPDATE SET status=EXCLUDED.status, reason=EXCLUDED.reason")
         .bind(Uuid::new_v4()).bind(id).bind(b.requirement_id).bind(&b.scope_item).bind(&b.status).bind(&b.reason)
         .execute(&s.pool).await.map_err(unavailable)?;
@@ -135,7 +141,11 @@ async fn get_redacted(State(s): State<AppState>, Path(oid): Path<Uuid>, Query(q)
     Ok(Json(serde_json::json!({"id": oid, "source_id": source, "digest": digest, "summary": summary,
                                 "sanitization_status": status, "content": "[redacted]"})))
 }
-async fn get_audit(State(s): State<AppState>) -> Result<Json<serde_json::Value>> {
+async fn get_audit(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (_a, r) = auth(&s, &headers)?;
+    if !matches!(r, Role::SecurityArchitect | Role::Supervisor) {
+        return Err(HorseError::Denied("audit requires security_architect/supervisor".into()));
+    }
     let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as("SELECT actor,operation,object_id,outcome FROM audit_events ORDER BY created_at DESC LIMIT 100")
         .fetch_all(&s.pool).await.map_err(unavailable)?;
     Ok(Json(serde_json::json!(rows)))

@@ -12,6 +12,15 @@ pub async fn audit(pool: &PgPool, actor: &str, role: &str, op: &str, object_id: 
     Ok(())
 }
 
+/// Audit inside the caller's transaction (closure): the audit record commits
+/// or rolls back together with the operation it describes — never post-commit.
+pub async fn audit_tx(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, actor: &str, role: &str, op: &str, object_id: &str, outcome: &str) -> Result<()> {
+    sqlx::query("INSERT INTO audit_events(id,actor,role,operation,object_id,outcome,correlation_id) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+        .bind(Uuid::new_v4()).bind(actor).bind(role).bind(op).bind(object_id).bind(outcome).bind(Uuid::new_v4())
+        .execute(&mut **tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    Ok(())
+}
+
 pub async fn create_engagement(pool: &PgPool, actor: &str, role: Role, fixture_id: &str) -> Result<serde_json::Value> {
     if !matches!(role, Role::SecurityArchitect | Role::ApplicationOwner | Role::Supervisor) {
         return Err(HorseError::Denied("role may not create engagements".into()));
@@ -24,8 +33,8 @@ pub async fn create_engagement(pool: &PgPool, actor: &str, role: Role, fixture_i
     sqlx::query("INSERT INTO engagement_members(engagement_id,actor,engagement_role) VALUES ($1,$2,$3)")
         .bind(id).bind(actor).bind(role.as_str()).execute(&mut *tx).await
         .map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    audit_tx(&mut tx, actor, role.as_str(), "create_engagement", &id.to_string(), "accepted").await?;
     tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
-    audit(pool, actor, role.as_str(), "create_engagement", &id.to_string(), "accepted").await?;
     Ok(serde_json::json!({"id": id, "fixture_id": fixture_id, "policy_revision": 1, "status": "authorized"}))
 }
 
@@ -44,8 +53,8 @@ pub async fn set_scope(pool: &PgPool, actor: &str, role: Role, engagement_id: Uu
     sqlx::query("INSERT INTO scope_items(id,engagement_id,name,disposition,reason,policy_revision) VALUES ($1,$2,$3,$4,$5,$6)")
         .bind(id).bind(engagement_id).bind(name).bind(disposition).bind(reason).bind(revision.0)
         .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    audit_tx(&mut tx, actor, role.as_str(), "set_scope", &id.to_string(), "accepted").await?;
     tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
-    audit(pool, actor, role.as_str(), "set_scope", &id.to_string(), "accepted").await?;
     Ok(serde_json::json!({"id": id, "disposition": disposition, "policy_revision": revision.0}))
 }
 
@@ -66,10 +75,12 @@ pub async fn add_member(pool: &PgPool, actor: &str, role: Role, engagement_id: U
     if !check_access(pool, engagement_id, actor, role).await? {
         return Err(HorseError::Denied("not an engagement member".into()));
     }
+    let mut tx = pool.begin().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     sqlx::query("INSERT INTO engagement_members(engagement_id,actor,engagement_role) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
-        .bind(engagement_id).bind(member_actor).bind(member_role).execute(pool).await
+        .bind(engagement_id).bind(member_actor).bind(member_role).execute(&mut *tx).await
         .map_err(|e| HorseError::Unavailable(e.to_string()))?;
-    audit(pool, actor, role.as_str(), "add_member", &engagement_id.to_string(), "accepted").await?;
+    audit_tx(&mut tx, actor, role.as_str(), "add_member", &engagement_id.to_string(), "accepted").await?;
+    tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     Ok(serde_json::json!({"engagement_id": engagement_id, "actor": member_actor, "engagement_role": member_role}))
 }
 
@@ -95,8 +106,8 @@ pub async fn stop(pool: &PgPool, actor: &str, role: Role, engagement_id: Uuid) -
         .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     sqlx::query("UPDATE runs SET status='stopped', ended_at=now() WHERE engagement_id=$1 AND status='running'").bind(engagement_id)
         .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    audit_tx(&mut tx, actor, role.as_str(), "stop", &engagement_id.to_string(), "accepted").await?;
     tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
-    audit(pool, actor, role.as_str(), "stop", &engagement_id.to_string(), "accepted").await?;
     let status: (String,) = sqlx::query_as("SELECT status FROM engagements WHERE id=$1").bind(engagement_id)
         .fetch_one(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     Ok(serde_json::json!({"id": engagement_id, "status": status.0, "confirmed": status.0 == "stopped"}))

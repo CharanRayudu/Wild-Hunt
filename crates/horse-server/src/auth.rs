@@ -15,8 +15,18 @@ pub struct AuthConfig { pub principals: Vec<Principal>, pub allow_header_auth: b
 
 pub fn hash_token(token: &str) -> String { format!("{:x}", Sha256::digest(token.as_bytes())) }
 
+impl AuthConfig {
+    /// Build from (actor, role, plaintext token) triples; only hashes are kept.
+    pub fn from_tokens(items: &[(&str, &str, &str)]) -> Self {
+        AuthConfig { allow_header_auth: false, principals: items.iter().map(|(a, r, t)| Principal {
+            actor: (*a).into(), role: Role::parse(r), token_hash: hash_token(t) }).collect() }
+    }
+}
+
 /// Load principals from HORSE_PRINCIPALS_JSON:
 /// [{"actor":"sup-1","role":"supervisor","token":"..."}, ...]
+/// Fail-closed (closure): header auth is allowed ONLY when explicitly enabled
+/// with HORSE_ALLOW_HEADER_AUTH=1 — never as an implicit fallback.
 pub fn load_from_env() -> AuthConfig {
     let mut principals = Vec::new();
     if let Ok(raw) = std::env::var("HORSE_PRINCIPALS_JSON") {
@@ -29,7 +39,7 @@ pub fn load_from_env() -> AuthConfig {
             }
         }
     }
-    let allow_header_auth = std::env::var("HORSE_ALLOW_HEADER_AUTH").map(|v| v == "1").unwrap_or(principals.is_empty());
+    let allow_header_auth = std::env::var("HORSE_ALLOW_HEADER_AUTH").map(|v| v == "1").unwrap_or(false);
     AuthConfig { principals, allow_header_auth }
 }
 
@@ -70,6 +80,15 @@ mod tests {
         let (actor, role) = resolve(&h, &cfg()).unwrap();
         assert_eq!(actor, "rev-1");
         assert_eq!(role, Role::IndependentReviewer);
+    }
+    #[test]
+    fn fail_closed_without_principals_or_explicit_header_mode() {
+        // No principals + header mode not explicitly enabled => deny, even
+        // with well-formed identity headers (closure: no implicit fallback).
+        let mut h = HeaderMap::new();
+        h.insert("x-horse-actor", "sup".parse().unwrap());
+        h.insert("x-horse-role", "supervisor".parse().unwrap());
+        assert!(resolve(&h, &AuthConfig::default()).is_err());
     }
     #[test]
     fn missing_or_bad_token_denied_when_principals_configured() {

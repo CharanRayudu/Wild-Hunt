@@ -24,11 +24,13 @@ pub async fn intake_observation(pool: &PgPool, actor: &str, role: Role, engageme
     // are stored and re-read/verified, not just referenced.
     let artifact_ref = vault::store(engagement_id, &digest, content)?;
     let id = Uuid::new_v4();
+    let mut tx = pool.begin().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     sqlx::query("INSERT INTO observations(id,engagement_id,source_id,fixture_revision,suite_version,digest,summary,artifact_ref) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(id).bind(engagement_id).bind(source_id).bind(fixture_revision).bind(suite_version)
         .bind(&digest).bind(summary).bind(&artifact_ref)
-        .execute(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
-    policy::audit(pool, actor, role.as_str(), "intake_observation", &id.to_string(), "accepted").await?;
+        .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    policy::audit_tx(&mut tx, actor, role.as_str(), "intake_observation", &id.to_string(), "accepted").await?;
+    tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     Ok(serde_json::json!({"id": id, "digest": digest, "sanitization_status": "quarantined"}))
 }
 
@@ -42,11 +44,13 @@ pub async fn submit_claim(pool: &PgPool, actor: &str, role: Role, engagement_id:
         if n.0 == 0 { return Err(HorseError::NotFound(format!("observation {oid} not in this engagement"))); }
     }
     let id = Uuid::new_v4();
+    let mut tx = pool.begin().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     sqlx::query("INSERT INTO claims(id,engagement_id,requirement_id,observation_ids,uncertainty,alternative_explanation,source,model_version) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(id).bind(engagement_id).bind(requirement_id).bind(observation_ids).bind(uncertainty)
         .bind(alternative).bind(role.as_str()).bind(model_version)
-        .execute(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
-    policy::audit(pool, actor, role.as_str(), "submit_claim", &id.to_string(), "accepted").await?;
+        .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    policy::audit_tx(&mut tx, actor, role.as_str(), "submit_claim", &id.to_string(), "accepted").await?;
+    tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     Ok(serde_json::json!({"id": id, "status": "unreviewed"}))
 }
 
@@ -68,6 +72,16 @@ pub fn build_snapshot(claim_id: Uuid, claim_revision: i32, requirement_id: Uuid,
 /// Traceability is established by this check — never asserted.
 pub fn verify_snapshot(snapshot: &serde_json::Value, claim_observation_ids: &[Uuid],
                        db_digests: &std::collections::HashMap<Uuid, String>) -> bool {
+    verify_snapshot_revision(snapshot, claim_observation_ids, db_digests, None)
+}
+
+/// As `verify_snapshot`, additionally requiring the snapshot's claim_revision
+/// to equal the review record's claim_revision (review-revision consistency).
+pub fn verify_snapshot_revision(snapshot: &serde_json::Value, claim_observation_ids: &[Uuid],
+                       db_digests: &std::collections::HashMap<Uuid, String>, review_revision: Option<i32>) -> bool {
+    if let Some(rev) = review_revision {
+        if snapshot["claim_revision"].as_i64() != Some(rev as i64) { return false; }
+    }
     let Some(obs) = snapshot["observations"].as_array() else { return false };
     if obs.len() != claim_observation_ids.len() { return false; }
     for o in obs {
@@ -116,24 +130,29 @@ pub async fn review_claim(pool: &PgPool, actor: &str, role: Role, claim_id: Uuid
         .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     sqlx::query("UPDATE claims SET status=$1, revision=revision+1 WHERE id=$2").bind(decision).bind(claim_id)
         .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    policy::audit_tx(&mut tx, actor, role.as_str(), "review_claim", &claim_id.to_string(), "accepted").await?;
     tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
-    policy::audit(pool, actor, role.as_str(), "review_claim", &claim_id.to_string(), "accepted").await?;
     Ok(serde_json::json!({"id": id, "claim_id": claim_id, "decision": decision}))
 }
 
 /// JSON report (§5.3) + SARIF export (interchange, not proof of accuracy).
 pub async fn build_report(pool: &PgPool, engagement_id: Uuid) -> Result<serde_json::Value> {
-    let findings: Vec<(Uuid, Uuid, Vec<Uuid>, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT c.id, c.requirement_id, c.observation_ids, r.reviewer_id, r.evidence_snapshot FROM claims c \
-         JOIN reviews r ON r.claim_id=c.id AND r.decision='confirmed' WHERE c.engagement_id=$1 AND c.status='confirmed'")
+    // Latest review per claim only (review-revision consistency): a stale
+    // confirmed review must not vouch for a claim whose revision has moved on.
+    let findings: Vec<(Uuid, Uuid, Vec<Uuid>, String, serde_json::Value, i32)> = sqlx::query_as(
+        "SELECT c.id, c.requirement_id, c.observation_ids, r.reviewer_id, r.evidence_snapshot, r.claim_revision FROM claims c \
+         JOIN LATERAL (SELECT * FROM reviews WHERE claim_id=c.id ORDER BY claim_revision DESC, created_at DESC LIMIT 1) r ON TRUE \
+         WHERE c.engagement_id=$1 AND c.status='confirmed' AND r.decision='confirmed'")
         .bind(engagement_id).fetch_all(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
-    // Traceability is computed (Phase 3): snapshot verified against DB digests.
+    // Traceability is computed: snapshot + revision verified against DB
+    // digests AND the stored vault bytes for every evidence observation.
     let mut confirmed = Vec::new();
-    for (cid, rid, obs, reviewer, snapshot) in &findings {
+    for (cid, rid, obs, reviewer, snapshot, rev) in &findings {
         let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, digest FROM observations WHERE id = ANY($1) AND engagement_id=$2")
             .bind(obs).bind(engagement_id).fetch_all(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
         let db: std::collections::HashMap<Uuid, String> = rows.into_iter().collect();
-        let traceable = verify_snapshot(snapshot, obs, &db);
+        let vault_ok = obs.iter().all(|oid| db.get(oid).map(|d| vault::retrieve(engagement_id, d).is_ok()).unwrap_or(false));
+        let traceable = vault_ok && verify_snapshot_revision(snapshot, obs, &db, Some(*rev));
         confirmed.push(serde_json::json!({
             "claim_id": cid, "requirement_id": rid, "evidence": obs, "reviewer": reviewer,
             "traceable": traceable, "snapshot_hash": snapshot["snapshot_hash"] }));
@@ -161,6 +180,7 @@ mod tests {
         let mut tampered = snap.clone();
         tampered["observations"][0]["digest"] = serde_json::json!("0".repeat(64));
         assert!(!verify_snapshot(&tampered, &[oid], &db));
+        assert!(!verify_snapshot_revision(&snap, &[oid], &db, Some(99)), "stale revision must not verify");
     }
 }
 

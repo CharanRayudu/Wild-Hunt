@@ -17,8 +17,8 @@ async fn main() {
     let pool = PgPoolOptions::new().max_connections(5).connect(&url).await.expect("connect PostgreSQL");
     sqlx::migrate!("../../migrations").run(&pool).await.expect("run migrations");
     let auth_cfg = auth::load_from_env();
-    if auth_cfg.principals.is_empty() {
-        tracing::warn!("no HORSE_PRINCIPALS_JSON configured: header-auth dev fallback (set HORSE_PRINCIPALS_JSON in deployment)");
+    if auth_cfg.principals.is_empty() && !auth_cfg.allow_header_auth {
+        tracing::warn!("fail-closed: no HORSE_PRINCIPALS_JSON and HORSE_ALLOW_HEADER_AUTH != 1: all authenticated endpoints will deny (health remains public)");
     }
     if let Err(e) = api::serve(pool, auth_cfg, port).await { eprintln!("server error: {:?}", e); std::process::exit(1); }
 }
