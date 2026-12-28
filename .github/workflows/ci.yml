@@ -22,11 +22,17 @@ jobs:
     env:
       DATABASE_URL_TEST: postgres://horse:horse-ci-only@127.0.0.1:5432/horse
     steps:
-      - uses: actions/checkout@v4
-        with:
-          # This repo uses SHA-256 object format; fetching the event SHA
-          # directly fails, so check out by branch ref instead.
-          ref: ${{ github.head_ref || github.ref_name }}
+      # This repo uses SHA-256 object format: actions/checkout initializes a
+      # SHA-1 repo and cannot fetch it, so check out manually with sha256.
+      - name: Checkout (SHA-256 repo)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          git init --object-format=sha256 -b work .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth 20 origin "$REF"
+          git checkout -B work FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
       - name: Mandatory gates (unit + integration + security regression)
         run: |
@@ -40,11 +46,17 @@ jobs:
   webui:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          # This repo uses SHA-256 object format; fetching the event SHA
-          # directly fails, so check out by branch ref instead.
-          ref: ${{ github.head_ref || github.ref_name }}
+      # This repo uses SHA-256 object format: actions/checkout initializes a
+      # SHA-1 repo and cannot fetch it, so check out manually with sha256.
+      - name: Checkout (SHA-256 repo)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          git init --object-format=sha256 -b work .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth 20 origin "$REF"
+          git checkout -B work FETCH_HEAD
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
