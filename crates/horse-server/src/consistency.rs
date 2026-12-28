@@ -21,13 +21,20 @@ pub async fn check(pool: &PgPool, engagement_id: Option<Uuid>) -> Result<serde_j
          AND ((r.decision IS NULL AND c.status != 'unreviewed') OR (r.decision IS NOT NULL AND c.status != r.decision))")
         .bind(engagement_id).fetch_all(pool).await.map_err(unavailable)?;
     add(rows, "claim_status_vs_latest_review", &mut violations);
-    // 2) Coverage assessed without any confirmed claim for that requirement.
+    // 2) Coverage semantics (formally defined): `assessed` means the
+    // requirement was examined; it does NOT imply a confirmed finding
+    // (assessed-with-no-issue is a legitimate, common outcome). The only
+    // coverage violation is an assessed item with no assessment record at
+    // all: no reason recorded, no claim for the requirement, no run for the
+    // engagement. Excluded/not_assessed/inconclusive never require findings.
     let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT cov.id::text, 'coverage assessed without confirmed claim' FROM coverage cov \
+        "SELECT cov.id::text, 'assessed without any assessment record (no reason, claim, or run)' FROM coverage cov \
          WHERE cov.status='assessed' AND ($1::uuid IS NULL OR cov.engagement_id=$1) \
-         AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.engagement_id=cov.engagement_id AND c.requirement_id=cov.requirement_id AND c.status='confirmed')")
+         AND cov.reason IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.engagement_id=cov.engagement_id AND c.requirement_id=cov.requirement_id) \
+         AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.engagement_id=cov.engagement_id)")
         .bind(engagement_id).fetch_all(pool).await.map_err(unavailable)?;
-    add(rows, "coverage_without_confirmed_claim", &mut violations);
+    add(rows, "coverage_assessed_without_record", &mut violations);
     // 3) Knowledge current body/version must match its latest version row.
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT k.id::text, 'item v' || k.version || ' vs history v' || COALESCE(v.version, 0) FROM knowledge_items k \

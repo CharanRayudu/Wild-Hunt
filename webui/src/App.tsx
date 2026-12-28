@@ -23,7 +23,7 @@ export default function App() {
 
   return (
     <main style={{ fontFamily: "system-ui", margin: "2rem auto", maxWidth: 880 }}>
-      <h1>HORSE -- Security Assurance Console</h1>
+      <h1 style={{ fontSize: 40, lineHeight: 1.1 }}>HORSE -- Security Assurance Console</h1>
       <p>Human-on-the-loop black-box assurance. Unreviewed claims are not findings;
          only an independent reviewer confirms (section 4.1/section 5).</p>
       <label>

@@ -64,11 +64,17 @@ pub async fn revoke_knowledge(pool: &PgPool, actor: &str, role: Role, knowledge_
         return Err(HorseError::Denied("role may not revoke knowledge".into()));
     }
     let mut tx = pool.begin().await.map_err(unavailable)?;
-    let n = sqlx::query("UPDATE knowledge_items SET approval_status='revoked', revoked_at=now(), revocation_reason=$1, updated_at=now() WHERE id=$2 AND approval_status != 'revoked'")
+    // Capture prior state BEFORE the update (Finding 01): a post-update read
+    // would record 'revoked' as its own predecessor.
+    let prior: Option<(String, i32)> = sqlx::query_as("SELECT approval_status, version FROM knowledge_items WHERE id=$1 FOR UPDATE")
+        .bind(knowledge_id).fetch_optional(&mut *tx).await.map_err(unavailable)?;
+    let (prior_status, prior_version) = prior.ok_or_else(|| HorseError::NotFound("unknown knowledge".into()))?;
+    if prior_status == "revoked" { return Err(HorseError::Conflict("knowledge already revoked".into())); }
+    let n = sqlx::query("UPDATE knowledge_items SET approval_status='revoked', revoked_at=now(), revocation_reason=$1, updated_at=now() WHERE id=$2")
         .bind(reason).bind(knowledge_id).execute(&mut *tx).await.map_err(unavailable)?;
     if n.rows_affected() == 0 { return Err(HorseError::Conflict("knowledge already revoked or unknown".into())); }
-    sqlx::query("INSERT INTO knowledge_transitions(knowledge_id,from_status,to_status,actor,reason) SELECT $1, approval_status, 'revoked', $2, $3 FROM knowledge_items WHERE id=$1")
-        .bind(knowledge_id).bind(actor).bind(reason).execute(&mut *tx).await.map_err(unavailable)?;
+    sqlx::query("INSERT INTO knowledge_transitions(knowledge_id,from_status,to_status,from_version,to_version,actor,reason) VALUES ($1,$2,'revoked',$3,$3,$4,$5)")
+        .bind(knowledge_id).bind(prior_status).bind(prior_version).bind(actor).bind(reason).execute(&mut *tx).await.map_err(unavailable)?;
     policy::audit_tx(&mut tx, actor, role.as_str(), "revoke_knowledge", &knowledge_id.to_string(), "accepted").await?;
     tx.commit().await.map_err(unavailable)?;
     Ok(serde_json::json!({"id": knowledge_id, "approval_status": "revoked"}))
@@ -134,12 +140,15 @@ pub async fn run_offline_analysis(pool: &PgPool, actor: &str, role: Role, engage
     let started = Instant::now();
     let knowledge = retrieve_knowledge(pool, engagement_id, "", 4000).await?;
     let knowledge_ids: Vec<Uuid> = knowledge.iter().filter_map(|k| k["id"].as_str().and_then(|s| s.parse().ok())).collect();
-    let observations: Vec<(Uuid, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, source_id, summary, digest FROM observations WHERE engagement_id=$1 ORDER BY created_at")
-        .bind(engagement_id).fetch_all(pool).await.map_err(unavailable)?;
-    // Declared resource budgets (P1), env-configurable with hard defaults.
     let max_obs: usize = std::env::var("HORSE_ANALYSIS_MAX_OBSERVATIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
     let token_budget: i32 = std::env::var("HORSE_ANALYSIS_TOKEN_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    // Fetch one row past the cap so incompleteness is detectable without
+    // retrieving the whole engagement (processing limits at the query).
+    let limit_rows = (max_obs as i64) + 1;
+    let observations: Vec<(Uuid, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT id, source_id, summary, digest FROM observations WHERE engagement_id=$1 ORDER BY created_at LIMIT $2")
+        .bind(engagement_id).bind(limit_rows).fetch_all(pool).await.map_err(unavailable)?;
+    // Budgets were declared before the observation query (query LIMIT).
     let total_obs = observations.len();
     let observations: Vec<_> = observations.into_iter().take(max_obs).collect();
     let run_id = Uuid::new_v4();
@@ -170,14 +179,17 @@ pub async fn run_offline_analysis(pool: &PgPool, actor: &str, role: Role, engage
             .bind(serde_json::json!([oid])).bind(serde_json::json!(krefs)).execute(&mut *tx).await.map_err(unavailable)?;
         filed += 1;
     }
-    policy::audit_tx(&mut tx, actor, role.as_str(), "offline_analysis", &run_id.to_string(), "accepted").await?;
-    tx.commit().await.map_err(unavailable)?;
-    let latency_ms = started.elapsed().as_millis() as i32;
-    // Canonical state: the stored run record must match what was reported.
+    // Atomic finalization (Finding 02): disposition, resource accounting and
+    // latency are written inside the same transaction as the run and its
+    // interpretations. An interruption anywhere rolls back all of it; there
+    // is no committed-but-unfinalized state.
     let stored_status = if budget_exhausted { "incomplete_budget" } else { "completed" };
+    let latency_ms = started.elapsed().as_millis() as i32;
     sqlx::query("UPDATE analysis_runs SET latency_ms=$1, status=$2, token_estimate=$3 WHERE id=$4")
         .bind(latency_ms).bind(stored_status).bind(running_tokens).bind(run_id)
-        .execute(pool).await.map_err(unavailable)?;
+        .execute(&mut *tx).await.map_err(unavailable)?;
+    policy::audit_tx(&mut tx, actor, role.as_str(), "offline_analysis", &run_id.to_string(), "accepted").await?;
+    tx.commit().await.map_err(unavailable)?;
     Ok(serde_json::json!({"analysis_run_id": run_id, "interpretations": filed, "knowledge_used": knowledge_ids.len(),
         "token_estimate": token_estimate, "latency_ms": latency_ms,
         "status": if budget_exhausted { "incomplete_budget" } else { "completed" },

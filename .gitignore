@@ -12,3 +12,5 @@ __pycache__/
 /skills/
 HORSE_Consolidated_Architecture_and_Engineering_Plan_v1.0.docx
 .env
+/webui/browser-test-results/
+/tools/

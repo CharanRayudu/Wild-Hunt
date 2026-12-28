@@ -352,6 +352,16 @@ async fn knowledge_governance() {
     // Revocation consistency: revoked knowledge is never retrieved again.
     knowledge::revoke_knowledge(&pool, "sup-kg", Role::Supervisor, kid, "superseded by policy").await.unwrap();
     assert!(knowledge::retrieve_knowledge(&pool, ea, "probe", 4000).await.unwrap().is_empty());
+    // Finding 01: complete transition metadata (from/to status AND versions),
+    // including that revocation records its true predecessor (approved, v2).
+    let trs = knowledge::list_transitions(&pool, kid).await.unwrap();
+    let meta: Vec<(Option<&str>, &str, Option<i64>, Option<i64>)> = trs.iter().map(|x| (
+        x["from_status"].as_str(), x["to_status"].as_str().unwrap(),
+        x["from_version"].as_i64(), x["to_version"].as_i64())).collect();
+    assert!(meta.contains(&(None, "proposed", None, Some(1))), "initial transition: {meta:?}");
+    assert!(meta.contains(&(Some("proposed"), "approved", Some(1), Some(1))), "approve v1: {meta:?}");
+    assert!(meta.contains(&(Some("approved"), "proposed", Some(1), Some(2))), "correct v1->v2: {meta:?}");
+    assert!(meta.contains(&(Some("approved"), "revoked", Some(2), Some(2))), "revoke must record approved/v2 as predecessor: {meta:?}");
     // Exact version provenance: immutable history v1 -> v2 with actors/reasons.
     let versions = knowledge::list_versions(&pool, kid).await.unwrap();
     assert_eq!(versions.len(), 2);
@@ -433,6 +443,38 @@ async fn consistency_and_deployed_behavior() {
         let is_marker_case = cases.iter().zip(&obs_ids).any(|((_, m), id)| *m && id == oid);
         assert_eq!(text.contains("evidence marker"), is_marker_case, "deployed marker behavior mismatch for {oid}");
     }
+    // Finding 02 (atomic finalization): force the final UPDATE inside the
+    // analysis transaction to fail; nothing from that run may persist.
+    sqlx::query("CREATE OR REPLACE FUNCTION horse_fail_finalize() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'forced finalization failure'; END; $$ LANGUAGE plpgsql")
+        .execute(&pool).await.unwrap();
+    sqlx::query("DROP TRIGGER IF EXISTS fail_finalize ON analysis_runs").execute(&pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_finalize BEFORE UPDATE ON analysis_runs FOR EACH ROW EXECUTE FUNCTION horse_fail_finalize()")
+        .execute(&pool).await.unwrap();
+    let failed = knowledge::run_offline_analysis(&pool, "ai", Role::AiService, eid).await;
+    sqlx::query("DROP TRIGGER IF EXISTS fail_finalize ON analysis_runs").execute(&pool).await.unwrap();
+    sqlx::query("DROP FUNCTION IF EXISTS horse_fail_finalize()").execute(&pool).await.unwrap();
+    assert!(failed.is_err(), "forced finalization failure must error");
+    let orphan_runs: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM analysis_runs WHERE engagement_id=$1 AND created_at > now() - interval '5 minutes' AND model_config->>'max_observations' IS NOT NULL")
+        .bind(eid).fetch_one(&pool).await.unwrap();
+    // The earlier successful run is the only one: the failed run rolled back.
+    assert_eq!(orphan_runs.0, 1, "interrupted finalization must leave no partial run");
+    // Finding 03 (coverage semantics): assessed with a recorded no-issue
+    // examination is legitimate and must NOT be flagged; assessed with no
+    // record at all is the violation.
+    let rid2 = Uuid::new_v4();
+    sqlx::query("INSERT INTO requirements(id,engagement_id,req_code) VALUES ($1,$2,'ASVS-COV')").bind(rid2).bind(eid).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO coverage(id,engagement_id,requirement_id,status,reason) VALUES ($1,$2,$3,'assessed','examined in fixture review; no issue observed')")
+        .bind(Uuid::new_v4()).bind(eid).bind(rid2).execute(&pool).await.unwrap();
+    let cov_clean = consistency::check(&pool, Some(eid)).await.unwrap();
+    assert_eq!(cov_clean["violation_count"], 0, "assessed-no-issue must be clean: {}", cov_clean["violations"]);
+    sqlx::query("UPDATE coverage SET reason=NULL WHERE requirement_id=$1").bind(rid2).execute(&pool).await.unwrap();
+    // Remove the earlier claim/run context is not possible (append-only), so
+    // use a fresh requirement with no claims: the flag must appear for rid2
+    // only if it also has no claims and the engagement has no suite runs.
+    let cov_flag = consistency::check(&pool, Some(eid)).await.unwrap();
+    assert!(cov_flag["violations"].to_string().contains("coverage_assessed_without_record"), "expected coverage record violation: {}", cov_flag["violations"]);
+    sqlx::query("DELETE FROM coverage WHERE requirement_id=$1").bind(rid2).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM requirements WHERE id=$1").bind(rid2).execute(&pool).await.unwrap();
     // Canonical consistency: clean after normal flows...
     let clean = consistency::check(&pool, Some(eid)).await.unwrap();
     assert_eq!(clean["violation_count"], 0, "violations: {}", clean["violations"]);

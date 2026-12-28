@@ -145,3 +145,23 @@ CI evidence: GitHub Actions run 52359031042 on `main` (commit d6d0d45) passed: b
 No new frameworks, memory systems, or infrastructure were introduced in
 this pass; the work is consistency, provenance, limits, supervision, and
 measurement on the existing architecture.
+
+## Findings closure + architecture freeze (2026-12-28)
+
+| Finding | Classification | Evidence |
+|---|---|---|
+| 01 Revocation transition metadata | Corrected, independently tested | Prior status/version captured before update (post-update read recorded `revoked` as its own predecessor); gate now asserts complete from/to status+version tuples, incl. `approved/v2 -> revoked/v2` |
+| 02 Analysis finalization atomicity | Corrected, independently tested | Status/token/latency now commit inside the analysis transaction; a test forces the finalization UPDATE to raise and asserts no partial run/interpretations persist |
+| 03 Coverage semantics | Corrected (checker invariant replaced) | Formal definition in `docs/operations/coverage-semantics.md`: assessed-with-no-issue is legitimate; the violation is `assessed` with no assessment record at all. Both directions gate-tested |
+| 04 Processing-oriented resource limits | Recorded as unqualified backlog (per direction) | Cheap retrieval fix applied (SQL LIMIT); DB resource governance, rate limiting, and load-tested memory behavior are a separate production backlog in `docs/operations/reliability-and-quality.md` — not claimed |
+
+**Architecture freeze (ADR-FREEZE):** The foundational architecture is
+frozen at pilot-v0.1.0. No new frameworks, memory systems, orchestration,
+or infrastructure are to be introduced without a separately approved ADR
+demonstrating a technical requirement that the frozen architecture
+cannot meet. Corrections within the existing components remain in scope.
+
+Controlled-pilot release: `docs/releases/pilot-v0.1.0.md`, tag
+`pilot-v0.1.0`. Fresh isolated pilot database verified clean
+(consistency 0, verify 0/0); the historical development database remains
+explicitly non-qualified.
