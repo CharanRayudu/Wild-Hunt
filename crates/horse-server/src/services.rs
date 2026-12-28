@@ -4,7 +4,7 @@
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
-use crate::{error::{HorseError, Result}, models::Role, policy};
+use crate::{error::{HorseError, Result}, models::Role, policy, vault};
 
 pub fn digest_hex(data: &[u8]) -> String { format!("{:x}", Sha256::digest(data)) }
 
@@ -20,10 +20,13 @@ pub async fn intake_observation(pool: &PgPool, actor: &str, role: Role, engageme
         return Err(HorseError::Denied(format!("scope '{source_id}' is not declared-included")));
     }
     let digest = digest_hex(content);
+    // Actual vault persistence with verified integrity (Phase 2) — the bytes
+    // are stored and re-read/verified, not just referenced.
+    let artifact_ref = vault::store(engagement_id, &digest, content)?;
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO observations(id,engagement_id,source_id,fixture_revision,suite_version,digest,summary,artifact_ref) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(id).bind(engagement_id).bind(source_id).bind(fixture_revision).bind(suite_version)
-        .bind(&digest).bind(summary).bind(format!("s3://horse-vault/{engagement_id}/{digest}"))
+        .bind(&digest).bind(summary).bind(&artifact_ref)
         .execute(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     policy::audit(pool, actor, role.as_str(), "intake_observation", &id.to_string(), "accepted").await?;
     Ok(serde_json::json!({"id": id, "digest": digest, "sanitization_status": "quarantined"}))
@@ -47,6 +50,46 @@ pub async fn submit_claim(pool: &PgPool, actor: &str, role: Role, engagement_id:
     Ok(serde_json::json!({"id": id, "status": "unreviewed"}))
 }
 
+/// Build an evidence snapshot binding claim revision -> observation digests.
+/// The snapshot hash makes later tampering detectable (Phase 3).
+pub fn build_snapshot(claim_id: Uuid, claim_revision: i32, requirement_id: Uuid,
+                      observations: &[(Uuid, String, String)]) -> serde_json::Value {
+    let body = serde_json::json!({
+        "claim_id": claim_id, "claim_revision": claim_revision, "requirement_id": requirement_id,
+        "observations": observations.iter().map(|(id, digest, source)| serde_json::json!({"id": id, "digest": digest, "source_id": source})).collect::<Vec<_>>()});
+    let hash = digest_hex(serde_json::to_string(&body).unwrap_or_default().as_bytes());
+    let mut snap = body;
+    snap["snapshot_hash"] = serde_json::json!(hash);
+    snap
+}
+
+/// Verify a snapshot against database evidence: ids must match the claim,
+/// digests must match stored observations, and the hash must recompute.
+/// Traceability is established by this check — never asserted.
+pub fn verify_snapshot(snapshot: &serde_json::Value, claim_observation_ids: &[Uuid],
+                       db_digests: &std::collections::HashMap<Uuid, String>) -> bool {
+    let Some(obs) = snapshot["observations"].as_array() else { return false };
+    if obs.len() != claim_observation_ids.len() { return false; }
+    for o in obs {
+        let (Some(id), Some(digest)) = (o["id"].as_str().and_then(|s| s.parse::<Uuid>().ok()), o["digest"].as_str()) else { return false };
+        if !claim_observation_ids.contains(&id) { return false; }
+        if db_digests.get(&id).map(String::as_str) != Some(digest) { return false; }
+    }
+    let mut body = snapshot.clone();
+    let stored = body["snapshot_hash"].as_str().unwrap_or("").to_string();
+    if let Some(obj) = body.as_object_mut() { obj.remove("snapshot_hash"); }
+    digest_hex(serde_json::to_string(&body).unwrap_or_default().as_bytes()) == stored
+}
+
+/// Authorized artifact retrieval with integrity verification (Phase 2).
+pub async fn get_artifact(pool: &PgPool, engagement_id: Uuid, observation_id: Uuid) -> Result<Vec<u8>> {
+    let row: Option<(String,)> = sqlx::query_as("SELECT digest FROM observations WHERE id=$1 AND engagement_id=$2")
+        .bind(observation_id).bind(engagement_id).fetch_optional(pool).await
+        .map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    let (digest,) = row.ok_or_else(|| HorseError::NotFound("observation not in this engagement".into()))?;
+    vault::retrieve(engagement_id, &digest)
+}
+
 /// Independent adjudication (Table 7). Re-review creates a new revision (§14.1).
 pub async fn review_claim(pool: &PgPool, actor: &str, role: Role, claim_id: Uuid, decision: &str, rationale: Option<&str>) -> Result<serde_json::Value> {
     if role != Role::IndependentReviewer {
@@ -55,27 +98,46 @@ pub async fn review_claim(pool: &PgPool, actor: &str, role: Role, claim_id: Uuid
     if !matches!(decision, "confirmed" | "rejected" | "inconclusive") {
         return Err(HorseError::Invalid(format!("invalid disposition: {decision}")));
     }
-    let rev: (i32,) = sqlx::query_as("SELECT revision FROM claims WHERE id=$1").bind(claim_id)
-        .fetch_optional(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?
-        .ok_or_else(|| HorseError::NotFound("unknown claim".into()))?;
+    // Transactional adjudication (Phase 3): lock the claim, snapshot the exact
+    // evidence digests reviewed, then insert review + update claim atomically.
+    let mut tx = pool.begin().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    let claim_row: Option<(i32, Uuid, Uuid, Vec<Uuid>)> = sqlx::query_as(
+        "SELECT revision, engagement_id, requirement_id, observation_ids FROM claims WHERE id=$1 FOR UPDATE")
+        .bind(claim_id).fetch_optional(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    let (rev, _eng, req_id, obs_ids) = claim_row.ok_or_else(|| HorseError::NotFound("unknown claim".into()))?;
+    let obs_rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT id, digest, source_id FROM observations WHERE id = ANY($1) ORDER BY id")
+        .bind(&obs_ids).fetch_all(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    if obs_rows.len() != obs_ids.len() { return Err(HorseError::Conflict("claim evidence missing".into())); }
+    let snapshot = build_snapshot(claim_id, rev, req_id, &obs_rows);
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO reviews(id,claim_id,reviewer_id,decision,rationale,evidence_snapshot,claim_revision) VALUES ($1,$2,$3,$4,$5,'{}',$6)")
-        .bind(id).bind(claim_id).bind(actor).bind(decision).bind(rationale).bind(rev.0)
-        .execute(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    sqlx::query("INSERT INTO reviews(id,claim_id,reviewer_id,decision,rationale,evidence_snapshot,claim_revision) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+        .bind(id).bind(claim_id).bind(actor).bind(decision).bind(rationale).bind(&snapshot).bind(rev)
+        .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     sqlx::query("UPDATE claims SET status=$1, revision=revision+1 WHERE id=$2").bind(decision).bind(claim_id)
-        .execute(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+        .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     policy::audit(pool, actor, role.as_str(), "review_claim", &claim_id.to_string(), "accepted").await?;
     Ok(serde_json::json!({"id": id, "claim_id": claim_id, "decision": decision}))
 }
 
 /// JSON report (§5.3) + SARIF export (interchange, not proof of accuracy).
 pub async fn build_report(pool: &PgPool, engagement_id: Uuid) -> Result<serde_json::Value> {
-    let findings: Vec<(Uuid, Uuid, Vec<Uuid>, String)> = sqlx::query_as(
-        "SELECT c.id, c.requirement_id, c.observation_ids, r.reviewer_id FROM claims c \
+    let findings: Vec<(Uuid, Uuid, Vec<Uuid>, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT c.id, c.requirement_id, c.observation_ids, r.reviewer_id, r.evidence_snapshot FROM claims c \
          JOIN reviews r ON r.claim_id=c.id AND r.decision='confirmed' WHERE c.engagement_id=$1 AND c.status='confirmed'")
         .bind(engagement_id).fetch_all(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
-    let confirmed: Vec<_> = findings.iter().map(|(cid, rid, obs, reviewer)| serde_json::json!({
-        "claim_id": cid, "requirement_id": rid, "evidence": obs, "reviewer": reviewer, "traceable": true })).collect();
+    // Traceability is computed (Phase 3): snapshot verified against DB digests.
+    let mut confirmed = Vec::new();
+    for (cid, rid, obs, reviewer, snapshot) in &findings {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, digest FROM observations WHERE id = ANY($1) AND engagement_id=$2")
+            .bind(obs).bind(engagement_id).fetch_all(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+        let db: std::collections::HashMap<Uuid, String> = rows.into_iter().collect();
+        let traceable = verify_snapshot(snapshot, obs, &db);
+        confirmed.push(serde_json::json!({
+            "claim_id": cid, "requirement_id": rid, "evidence": obs, "reviewer": reviewer,
+            "traceable": traceable, "snapshot_hash": snapshot["snapshot_hash"] }));
+    }
     let coverage: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
         "SELECT requirement_id,status,reason FROM coverage WHERE engagement_id=$1")
         .bind(engagement_id).fetch_all(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
@@ -84,6 +146,22 @@ pub async fn build_report(pool: &PgPool, engagement_id: Uuid) -> Result<serde_js
         "coverage": coverage.iter().map(|(r,s,why)| serde_json::json!({"requirement_id": r, "status": s, "reason": why})).collect::<Vec<_>>(),
         "limitations": "Black-box observed behavior only; no code-level root cause without supporting material (§5.3). Unassessed/excluded items disclosed, not implied tested."
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn snapshot_verification_detects_tampering() {
+        let oid = Uuid::new_v4();
+        let digest = digest_hex(b"evidence-bytes");
+        let snap = build_snapshot(Uuid::new_v4(), 1, Uuid::new_v4(), &[(oid, digest.clone(), "fixture-1".into())]);
+        let db: std::collections::HashMap<Uuid, String> = [(oid, digest)].into_iter().collect();
+        assert!(verify_snapshot(&snap, &[oid], &db));
+        let mut tampered = snap.clone();
+        tampered["observations"][0]["digest"] = serde_json::json!("0".repeat(64));
+        assert!(!verify_snapshot(&tampered, &[oid], &db));
+    }
 }
 
 pub fn to_sarif(report: &serde_json::Value) -> serde_json::Value {

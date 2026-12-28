@@ -5,15 +5,21 @@ use axum::{extract::{Path, Query, State}, http::HeaderMap, routing::{get, post},
 use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
-use crate::{automation, error::{HorseError, Result}, models::Role, policy, services};
+use crate::{auth as auth_mod, automation, error::{HorseError, Result}, models::Role, policy, services};
 
 #[derive(Clone)]
-pub struct AppState { pub pool: PgPool }
+pub struct AppState { pub pool: PgPool, pub auth: auth_mod::AuthConfig }
 
-fn auth(headers: &HeaderMap) -> (String, Role) {
-    let actor = headers.get("x-horse-actor").and_then(|v| v.to_str().ok()).unwrap_or("anon").to_string();
-    let role = headers.get("x-horse-role").and_then(|v| v.to_str().ok()).unwrap_or("operator");
-    (actor, Role::parse(role))
+/// Authenticated principal (Phase 1): role comes from the server-side
+/// credential, never from a client-supplied role declaration alone.
+fn auth(state: &AppState, headers: &HeaderMap) -> Result<(String, Role)> {
+    auth_mod::resolve(headers, &state.auth)
+}
+
+/// Engagement-level access guard (Phase 1).
+async fn guard(state: &AppState, engagement_id: Uuid, actor: &str, role: Role) -> Result<()> {
+    if policy::check_access(&state.pool, engagement_id, actor, role).await? { Ok(()) }
+    else { Err(HorseError::Denied("not an engagement member".into())) }
 }
 fn unavailable(e: sqlx::Error) -> HorseError { HorseError::Unavailable(e.to_string()) }
 
@@ -27,15 +33,17 @@ fn unavailable(e: sqlx::Error) -> HorseError { HorseError::Unavailable(e.to_stri
 #[derive(Deserialize)] pub struct ReportQuery { format: Option<String> }
 #[derive(Deserialize)] pub struct AutomationIn { profile_ref: Option<String> }
 
-async fn get_plan(State(s): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<serde_json::Value>> {
+async fn get_plan(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     let plan = automation::build_plan(&s.pool, id).await?;
     Ok(Json(serde_json::json!({"engagement_id": id, "steps": plan})))
 }
 async fn run_automation(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<AutomationIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&headers);
+    let (a, r) = auth(&s, &headers)?;
     Ok(Json(automation::run_automation(&s.pool, &a, r, id, b.profile_ref.as_deref().unwrap_or("pilot-suite-1")).await?))
 }
-async fn get_clusters(State(s): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<serde_json::Value>> {
+async fn get_clusters(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     Ok(Json(automation::cluster_observations(&s.pool, id).await?))
 }
 
@@ -43,19 +51,21 @@ async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status":"ok","service":"horse","version":"0.1.0"}))
 }
 async fn create_engagement(State(s): State<AppState>, headers: HeaderMap, Json(b): Json<EngagementIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&headers);
+    let (a, r) = auth(&s, &headers)?;
     Ok(Json(policy::create_engagement(&s.pool, &a, r, &b.fixture_id).await?))
 }
 async fn set_scope(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<ScopeIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&headers);
+    let (a, r) = auth(&s, &headers)?;
     Ok(Json(policy::set_scope(&s.pool, &a, r, id, &b.name, &b.disposition, b.reason.as_deref()).await?))
 }
-async fn get_scope(State(s): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<serde_json::Value>> {
+async fn get_scope(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     let rows: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as("SELECT id,name,disposition,reason FROM scope_items WHERE engagement_id=$1")
         .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
     Ok(Json(serde_json::json!({"engagement_id": id, "items": rows})))
 }
-async fn get_status(State(s): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<serde_json::Value>> {
+async fn get_status(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     let n: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM observations WHERE engagement_id=$1").bind(id)
         .fetch_one(&s.pool).await.map_err(unavailable)?;
     Ok(Json(serde_json::json!({"engagement_id": id, "observations": n.0})))
@@ -70,17 +80,17 @@ async fn add_requirement(State(s): State<AppState>, Path(id): Path<Uuid>, Json(b
     Ok(Json(serde_json::json!({"id": rid, "req_code": b.req_code})))
 }
 async fn intake_observation(State(s): State<AppState>, headers: HeaderMap, Json(b): Json<ObservationIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&headers);
+    let (a, r) = auth(&s, &headers)?;
     Ok(Json(services::intake_observation(&s.pool, &a, r, b.engagement_id, &b.source_id, b.content.as_bytes(),
         b.fixture_revision.as_deref(), b.suite_version.as_deref(), b.summary.as_deref()).await?))
 }
 async fn submit_claim(State(s): State<AppState>, headers: HeaderMap, Json(b): Json<ClaimIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&headers);
+    let (a, r) = auth(&s, &headers)?;
     Ok(Json(services::submit_claim(&s.pool, &a, r, b.engagement_id, b.requirement_id, &b.observation_ids,
         b.uncertainty.as_deref(), b.alternative_explanation.as_deref(), b.model_version.as_deref()).await?))
 }
 async fn review_claim(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<ReviewIn>) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&headers);
+    let (a, r) = auth(&s, &headers)?;
     Ok(Json(services::review_claim(&s.pool, &a, r, id, &b.decision, b.rationale.as_deref()).await?))
 }
 async fn set_coverage(State(s): State<AppState>, Path(id): Path<Uuid>, Json(b): Json<CoverageIn>) -> Result<Json<serde_json::Value>> {
@@ -89,13 +99,41 @@ async fn set_coverage(State(s): State<AppState>, Path(id): Path<Uuid>, Json(b): 
         .execute(&s.pool).await.map_err(unavailable)?;
     Ok(Json(serde_json::json!({"status": b.status})))
 }
-async fn get_report(State(s): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<ReportQuery>) -> Result<Json<serde_json::Value>> {
+async fn get_report(State(s): State<AppState>, Path(id): Path<Uuid>, Query(q): Query<ReportQuery>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     let report = services::build_report(&s.pool, id).await?;
     Ok(Json(if q.format.as_deref() == Some("sarif") { services::to_sarif(&report) } else { report }))
 }
 async fn stop_engagement(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
-    let (a, r) = auth(&headers);
+    let (a, r) = auth(&s, &headers)?;
     Ok(Json(policy::stop(&s.pool, &a, r, id).await?))
+}
+#[derive(Deserialize)] pub struct MemberIn { actor: String, engagement_role: String }
+#[derive(Deserialize)] pub struct ArtifactQuery { engagement_id: Uuid }
+
+async fn add_member(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(b): Json<MemberIn>) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?;
+    Ok(Json(policy::add_member(&s.pool, &a, r, id, &b.actor, &b.engagement_role).await?))
+}
+async fn get_artifact(State(s): State<AppState>, Path(oid): Path<Uuid>, Query(q): Query<ArtifactQuery>, headers: HeaderMap) -> Result<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let (a, r) = auth(&s, &headers)?;
+    guard(&s, q.engagement_id, &a, r).await?;
+    if !matches!(r, Role::IndependentReviewer | Role::Operator | Role::Supervisor | Role::SecurityArchitect | Role::ApplicationOwner) {
+        return Err(HorseError::Denied("role may not retrieve artifacts".into()));
+    }
+    let bytes = services::get_artifact(&s.pool, q.engagement_id, oid).await?;
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+}
+async fn get_redacted(State(s): State<AppState>, Path(oid): Path<Uuid>, Query(q): Query<ArtifactQuery>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?;
+    guard(&s, q.engagement_id, &a, r).await?;
+    let row: Option<(String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT source_id, digest, summary, sanitization_status FROM observations WHERE id=$1 AND engagement_id=$2")
+        .bind(oid).bind(q.engagement_id).fetch_optional(&s.pool).await.map_err(unavailable)?;
+    let (source, digest, summary, status) = row.ok_or_else(|| HorseError::NotFound("observation not in this engagement".into()))?;
+    Ok(Json(serde_json::json!({"id": oid, "source_id": source, "digest": digest, "summary": summary,
+                                "sanitization_status": status, "content": "[redacted]"})))
 }
 async fn get_audit(State(s): State<AppState>) -> Result<Json<serde_json::Value>> {
     let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as("SELECT actor,operation,object_id,outcome FROM audit_events ORDER BY created_at DESC LIMIT 100")
@@ -103,7 +141,7 @@ async fn get_audit(State(s): State<AppState>) -> Result<Json<serde_json::Value>>
     Ok(Json(serde_json::json!(rows)))
 }
 
-pub fn router(pool: PgPool) -> Router {
+pub fn router(pool: PgPool, auth_cfg: auth_mod::AuthConfig) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/engagements", post(create_engagement))
@@ -120,12 +158,15 @@ pub fn router(pool: PgPool) -> Router {
         .route("/engagements/{id}/automation/run", post(run_automation))
         .route("/engagements/{id}/clusters", get(get_clusters))
         .route("/audit", get(get_audit))
-        .with_state(AppState { pool })
+        .route("/engagements/{id}/members", post(add_member))
+        .route("/observations/{id}/artifact", get(get_artifact))
+        .route("/observations/{id}/redacted", get(get_redacted))
+        .with_state(AppState { pool, auth: auth_cfg })
 }
 
-pub async fn serve(pool: PgPool, port: u16) -> Result<()> {
+pub async fn serve(pool: PgPool, auth_cfg: auth_mod::AuthConfig, port: u16) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await
         .map_err(|e| HorseError::Unavailable(e.to_string()))?;
     tracing::info!("HORSE server on 0.0.0.0:{port}");
-    axum::serve(listener, router(pool)).await.map_err(|e| HorseError::Unavailable(e.to_string()))
+    axum::serve(listener, router(pool, auth_cfg)).await.map_err(|e| HorseError::Unavailable(e.to_string()))
 }

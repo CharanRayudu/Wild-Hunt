@@ -10,8 +10,12 @@ export interface Report {
   limitations: string;
 }
 
+// Phase 1: when VITE_HORSE_TOKEN is set, identity/role come from the bearer
+// credential server-side. The role argument is only a dev-fallback hint.
+const TOKEN = import.meta.env.VITE_HORSE_TOKEN as string | undefined;
 const headers = (role: string) => ({
   "Content-Type": "application/json",
+  ...(TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {}),
   "X-HORSE-Actor": "webui-operator",
   "X-HORSE-Role": role,
 });

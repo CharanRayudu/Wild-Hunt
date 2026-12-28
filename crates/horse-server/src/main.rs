@@ -1,7 +1,6 @@
 //! HORSE server — Rust/Tokio/Axum modular monolith (spec §11, Table 15).
 //! Usage: horse-server serve [--port 8000]   (DATABASE_URL must point at PostgreSQL)
-mod api; mod automation; mod error; mod models; mod policy; mod services;
-
+use horse_server::{api, auth};
 use sqlx::postgres::PgPoolOptions;
 
 #[tokio::main]
@@ -17,5 +16,9 @@ async fn main() {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL required (PostgreSQL, Table 15)");
     let pool = PgPoolOptions::new().max_connections(5).connect(&url).await.expect("connect PostgreSQL");
     sqlx::migrate!("../../migrations").run(&pool).await.expect("run migrations");
-    if let Err(e) = api::serve(pool, port).await { eprintln!("server error: {:?}", e); std::process::exit(1); }
+    let auth_cfg = auth::load_from_env();
+    if auth_cfg.principals.is_empty() {
+        tracing::warn!("no HORSE_PRINCIPALS_JSON configured: header-auth dev fallback (set HORSE_PRINCIPALS_JSON in deployment)");
+    }
+    if let Err(e) = api::serve(pool, auth_cfg, port).await { eprintln!("server error: {:?}", e); std::process::exit(1); }
 }

@@ -17,9 +17,14 @@ pub async fn create_engagement(pool: &PgPool, actor: &str, role: Role, fixture_i
         return Err(HorseError::Denied("role may not create engagements".into()));
     }
     let id = Uuid::new_v4();
+    let mut tx = pool.begin().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     sqlx::query("INSERT INTO engagements(id,owner,fixture_id) VALUES ($1,$2,$3)")
-        .bind(id).bind(actor).bind(fixture_id).execute(pool).await
+        .bind(id).bind(actor).bind(fixture_id).execute(&mut *tx).await
         .map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    sqlx::query("INSERT INTO engagement_members(engagement_id,actor,engagement_role) VALUES ($1,$2,$3)")
+        .bind(id).bind(actor).bind(role.as_str()).execute(&mut *tx).await
+        .map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     audit(pool, actor, role.as_str(), "create_engagement", &id.to_string(), "accepted").await?;
     Ok(serde_json::json!({"id": id, "fixture_id": fixture_id, "policy_revision": 1, "status": "authorized"}))
 }
@@ -29,12 +34,43 @@ pub async fn set_scope(pool: &PgPool, actor: &str, role: Role, engagement_id: Uu
         audit(pool, actor, role.as_str(), "set_scope", &engagement_id.to_string(), "denied").await.ok();
         return Err(HorseError::Denied("only security_architect/application_owner change scope".into()));
     }
+    // Versioned scope (Phase 1): every change bumps the engagement policy
+    // revision inside one transaction; prior scope rows are immutable history.
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO scope_items(id,engagement_id,name,disposition,reason,policy_revision) SELECT $1,$2,$3,$4,$5,policy_revision FROM engagements WHERE id=$2")
-        .bind(id).bind(engagement_id).bind(name).bind(disposition).bind(reason)
-        .execute(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    let mut tx = pool.begin().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    let revision: (i32,) = sqlx::query_as("UPDATE engagements SET policy_revision = policy_revision + 1 WHERE id=$1 RETURNING policy_revision")
+        .bind(engagement_id).fetch_optional(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?
+        .ok_or_else(|| HorseError::NotFound("unknown engagement".into()))?;
+    sqlx::query("INSERT INTO scope_items(id,engagement_id,name,disposition,reason,policy_revision) VALUES ($1,$2,$3,$4,$5,$6)")
+        .bind(id).bind(engagement_id).bind(name).bind(disposition).bind(reason).bind(revision.0)
+        .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     audit(pool, actor, role.as_str(), "set_scope", &id.to_string(), "accepted").await?;
-    Ok(serde_json::json!({"id": id, "disposition": disposition}))
+    Ok(serde_json::json!({"id": id, "disposition": disposition, "policy_revision": revision.0}))
+}
+
+/// Engagement-level access (Phase 1): oversight roles (architect, supervisor,
+/// independent reviewer) may access any engagement; all other principals must
+/// be engagement members. Enforced server-side, independent of the frontend.
+pub async fn check_access(pool: &PgPool, engagement_id: Uuid, actor: &str, role: Role) -> Result<bool> {
+    if matches!(role, Role::SecurityArchitect | Role::Supervisor | Role::IndependentReviewer) { return Ok(true); }
+    let n: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM engagement_members WHERE engagement_id=$1 AND actor=$2")
+        .bind(engagement_id).bind(actor).fetch_one(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    Ok(n.0 > 0)
+}
+
+pub async fn add_member(pool: &PgPool, actor: &str, role: Role, engagement_id: Uuid, member_actor: &str, member_role: &str) -> Result<serde_json::Value> {
+    if !matches!(role, Role::SecurityArchitect | Role::Supervisor | Role::ApplicationOwner) {
+        return Err(HorseError::Denied("role may not manage engagement members".into()));
+    }
+    if !check_access(pool, engagement_id, actor, role).await? {
+        return Err(HorseError::Denied("not an engagement member".into()));
+    }
+    sqlx::query("INSERT INTO engagement_members(engagement_id,actor,engagement_role) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
+        .bind(engagement_id).bind(member_actor).bind(member_role).execute(pool).await
+        .map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    audit(pool, actor, role.as_str(), "add_member", &engagement_id.to_string(), "accepted").await?;
+    Ok(serde_json::json!({"engagement_id": engagement_id, "actor": member_actor, "engagement_role": member_role}))
 }
 
 /// Default-deny: only explicit `included` scope under a live (non-stopped) engagement authorizes work.
@@ -53,10 +89,13 @@ pub async fn stop(pool: &PgPool, actor: &str, role: Role, engagement_id: Uuid) -
     if !matches!(role, Role::Supervisor | Role::SecurityArchitect) {
         return Err(HorseError::Denied("only supervisor/security_architect may stop".into()));
     }
+    // Transactional stop (Phase 3): engagement + running runs change atomically.
+    let mut tx = pool.begin().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     sqlx::query("UPDATE engagements SET status='stopped', stopped_at=now() WHERE id=$1").bind(engagement_id)
-        .execute(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+        .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     sqlx::query("UPDATE runs SET status='stopped', ended_at=now() WHERE engagement_id=$1 AND status='running'").bind(engagement_id)
-        .execute(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+        .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
+    tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     audit(pool, actor, role.as_str(), "stop", &engagement_id.to_string(), "accepted").await?;
     let status: (String,) = sqlx::query_as("SELECT status FROM engagements WHERE id=$1").bind(engagement_id)
         .fetch_one(pool).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;

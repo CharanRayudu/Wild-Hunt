@@ -31,7 +31,12 @@ services:
     environment:
       DATABASE_URL: postgres://horse:${POSTGRES_PASSWORD:-horse-pilot-only}@postgres:5432/horse
       S3_ENDPOINT: http://minio:9000
+      # Phase 1: server-side principals, e.g.
+      # [{"actor":"sup-1","role":"supervisor","token":"..."}] (use secrets in deployment)
+      HORSE_PRINCIPALS_JSON: ${HORSE_PRINCIPALS_JSON:-}
+      HORSE_VAULT_DIR: /data/vault
       RUST_LOG: horse=info
+    volumes: ["horsevault:/data/vault"]
     ports: ["8000:8000"]
     depends_on:
       postgres:
@@ -42,3 +47,4 @@ services:
 volumes:
   pgdata:
   vaultdata:
+  horsevault:
