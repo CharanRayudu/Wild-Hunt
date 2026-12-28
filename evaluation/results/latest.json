@@ -1,6 +1,8 @@
 {
+  "evaluator_type": "reference_offline_harness_not_deployed",
+  "deployed_behavior": "horse-server knowledge::run_offline_analysis over live engagement evidence; this harness does not exercise the deployed HTTP/DB path and its metrics describe the reference predictor on fixtures only",
   "experiment": {
-    "model": "offline-classifier marker-heuristic-0.1 (deterministic, no external model)",
+    "model": "reference predictor: marker-heuristic-0.1 (deterministic, no external model)",
     "knowledge_version": [
       "KN-DEBUG@v1",
       "KN-STALE@v1"
@@ -8,7 +10,8 @@
     "dataset": "corpus_eval.jsonl",
     "dataset_sha256": "c8df8c4445c39869eab9727238879f1c9cb2a01e09120c4f60a4081e62d2a56f",
     "dataset_cases": 24,
-    "source_commit_at_run": "d2b3bcf911197977f24c00c85534d682a7b024a22a03444c02ad2eec37e5fff1",
+    "source_commit_at_run": "0d602a1c3c22de11551ad7a44d6c8d02750bd4ee7e16273b887d50ea68d73f2a",
+    "workspace_dirty_at_run": true,
     "config": {
       "markers": [
         "stack trace",
@@ -22,30 +25,74 @@
   },
   "results": {
     "baseline_no_knowledge": {
+      "confusion_matrix": {
+        "positive": {
+          "positive": 8,
+          "benign": 0,
+          "abstain": 0
+        },
+        "benign": {
+          "positive": 4,
+          "benign": 0,
+          "abstain": 4
+        },
+        "ambiguous": {
+          "positive": 4,
+          "benign": 0,
+          "abstain": 4
+        }
+      },
+      "tp": 8,
+      "fp": 8,
+      "fn": 0,
+      "tn": 8,
       "precision": 0.5,
       "recall": 1.0,
-      "false_positive_rate": 1.0,
+      "false_positive_rate": 0.5,
       "false_negative_rate": 0.0,
       "appropriate_abstention": 0.5,
-      "evidence_grounding": 1.0,
-      "human_reviewer_agreement": 0.5,
+      "evidence_grounding_reference_presence": 1.0,
+      "human_reviewer_agreement_exact": 0.5,
+      "human_reviewer_agreement_confirmation": 0.6667,
       "knowledge_retrieval_p_at_3": 0.0,
       "token_estimate": 355,
       "repeatability": 1.0,
-      "latency_ms_total": 0.953
+      "latency_ms_total": 0.391
     },
     "knowledge_assisted": {
+      "confusion_matrix": {
+        "positive": {
+          "positive": 8,
+          "benign": 0,
+          "abstain": 0
+        },
+        "benign": {
+          "positive": 0,
+          "benign": 4,
+          "abstain": 4
+        },
+        "ambiguous": {
+          "positive": 0,
+          "benign": 0,
+          "abstain": 8
+        }
+      },
+      "tp": 8,
+      "fp": 0,
+      "fn": 0,
+      "tn": 16,
       "precision": 1.0,
       "recall": 1.0,
       "false_positive_rate": 0.0,
       "false_negative_rate": 0.0,
       "appropriate_abstention": 1.0,
-      "evidence_grounding": 1.0,
-      "human_reviewer_agreement": 0.8333,
+      "evidence_grounding_reference_presence": 1.0,
+      "human_reviewer_agreement_exact": 0.8333,
+      "human_reviewer_agreement_confirmation": 1.0,
       "knowledge_retrieval_p_at_3": 1.0,
       "token_estimate": 355,
       "repeatability": 1.0,
-      "latency_ms_total": 0.449
+      "latency_ms_total": 1.122
     }
   },
   "interpretation": "Fixture-scale deterministic results. Knowledge assistance is expected to reduce false positives on approved-probe fixtures and increase abstention on stale fixtures; this is not a production accuracy claim."

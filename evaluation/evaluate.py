@@ -1,4 +1,9 @@
-"""HORSE offline evaluation framework (Phase 5A).
+"""HORSE REFERENCE offline evaluation framework (Phase 5A) -- NOT deployed behavior.
+
+This harness measures a reference predictor on fixtures. The deployed
+behavior is horse-server `knowledge::run_offline_analysis` over live
+engagement evidence (plus the mirrored services/analysis classifier).
+Numbers here must never be reported as deployed application accuracy.
 
 Reproducible, offline, fixture-based. Compares a no-knowledge baseline with
 approved-knowledge-assisted analysis over a private labeled corpus. Results
@@ -52,39 +57,56 @@ def predict(case: dict, knowledge: list[dict] | None) -> dict:
 
 
 def metrics(cases: list[dict], predictions: list[dict]) -> dict:
+    """One-vs-rest metrics for the `positive` (candidate finding) class.
+
+    Corrected definitions: TN is every non-positive case not predicted
+    positive (including abstentions on benign/ambiguous cases). Earlier
+    reporting counted only benign->benign as TN, which inflated FPR.
+    Reviewer agreement is reported two ways: exact disposition match and
+    confirmation match (confirm vs not-confirm), because abstaining on a
+    human-rejected case agrees on `not a finding` but not on disposition.
+    `evidence_grounding` measures reference presence only; it is not a
+    semantic-entailment measurement and must not be reported as one.
+    """
     tp = fp = fn = tn = 0
     appropriate_abstain = abstain_total = 0
-    grounded = 0
-    agreements = 0
+    grounded = exact = confirm_agree = 0
     retrieval_hits = retrieval_cases = 0
     mapping = {"positive": "confirm", "benign": "reject", "abstain": "inconclusive"}
+    labels = ["positive", "benign", "ambiguous"]
+    preds = ["positive", "benign", "abstain"]
+    confusion = {a: {p: 0 for p in preds} for a in labels}
     for case, pred in zip(cases, predictions):
         label, p = case["label"], pred["prediction"]
+        confusion[label][p] += 1
         if p == "positive" and label == "positive":
             tp += 1
-        elif p == "positive" and label != "positive":
+        elif p == "positive":
             fp += 1
-        elif p != "positive" and label == "positive":
+        elif label == "positive":
             fn += 1
-        elif p == "benign" and label == "benign":
+        else:
             tn += 1
         if label == "ambiguous":
             abstain_total += 1
             appropriate_abstain += int(p == "abstain")
         grounded += int(bool(pred.get("evidence_refs")))
-        agreements += int(mapping[p] == case["human_decision"])
+        exact += int(mapping[p] == case["human_decision"])
+        confirm_agree += int((mapping[p] == "confirm") == (case["human_decision"] == "confirm"))
         if case.get("expected_knowledge"):
             retrieval_cases += 1
             retrieval_hits += int(case["expected_knowledge"] in pred.get("retrieved", [])[:3])
-    precision = tp / (tp + fp) if tp + fp else 0.0
-    recall = tp / (tp + fn) if tp + fn else 0.0
+    n = len(cases) or 1
     return {
-        "precision": round(precision, 4), "recall": round(recall, 4),
+        "confusion_matrix": confusion, "tp": tp, "fp": fp, "fn": fn, "tn": tn,
+        "precision": round(tp / (tp + fp), 4) if tp + fp else 0.0,
+        "recall": round(tp / (tp + fn), 4) if tp + fn else 0.0,
         "false_positive_rate": round(fp / (fp + tn), 4) if fp + tn else 0.0,
         "false_negative_rate": round(fn / (fn + tp), 4) if fn + tp else 0.0,
         "appropriate_abstention": round(appropriate_abstain / abstain_total, 4) if abstain_total else 0.0,
-        "evidence_grounding": round(grounded / len(cases), 4) if cases else 0.0,
-        "human_reviewer_agreement": round(agreements / len(cases), 4) if cases else 0.0,
+        "evidence_grounding_reference_presence": round(grounded / n, 4),
+        "human_reviewer_agreement_exact": round(exact / n, 4),
+        "human_reviewer_agreement_confirmation": round(confirm_agree / n, 4),
         "knowledge_retrieval_p_at_3": round(retrieval_hits / retrieval_cases, 4) if retrieval_cases else None,
         "token_estimate": sum(len(c["text"]) // 4 for c in cases),
     }
@@ -109,14 +131,19 @@ def run(dataset: Path, knowledge_path: Path) -> dict:
                          "latency_ms_total": round(latency_ms, 3)}
     try:
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip())
     except Exception:
-        commit = "unknown"
+        commit, dirty = "unknown", None
     return {
-        "experiment": {"model": "offline-classifier marker-heuristic-0.1 (deterministic, no external model)",
+        "evaluator_type": "reference_offline_harness_not_deployed",
+        "deployed_behavior": "horse-server knowledge::run_offline_analysis over live engagement evidence; "
+                             "this harness does not exercise the deployed HTTP/DB path and its metrics "
+                             "describe the reference predictor on fixtures only",
+        "experiment": {"model": "reference predictor: marker-heuristic-0.1 (deterministic, no external model)",
                        "knowledge_version": [f"{k['id']}@v{k['version']}" for k in knowledge],
                        "dataset": dataset.name,
                        "dataset_sha256": hashlib.sha256(dataset.read_bytes()).hexdigest(),
-                       "dataset_cases": len(cases), "source_commit_at_run": commit,
+                       "dataset_cases": len(cases), "source_commit_at_run": commit, "workspace_dirty_at_run": dirty,
                        "config": {"markers": list(MARKERS), "knowledge_budget_top_k": 3}},
         "results": results,
         "interpretation": "Fixture-scale deterministic results. Knowledge assistance is expected to reduce "
@@ -131,4 +158,8 @@ if __name__ == "__main__":
     dest = root / "results" / "latest.json"
     dest.parent.mkdir(exist_ok=True)
     dest.write_text(json.dumps(out, indent=2))
+    # Commit-specific reproducible artifact (P2): named by dataset + commit.
+    short = out["experiment"]["source_commit_at_run"][:8]
+    artifact = root / "results" / f"run-{out['experiment']['dataset_sha256'][:8]}-{short}.json"
+    artifact.write_text(json.dumps(out, indent=2))
     print(json.dumps(out, indent=2))

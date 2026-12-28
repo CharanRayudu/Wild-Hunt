@@ -17,12 +17,23 @@ def test_reproducibility_and_metrics():
     for arm in out["results"].values():
         assert arm["repeatability"] == 1.0
         assert 0.0 <= arm["precision"] <= 1.0
-        assert arm["evidence_grounding"] == 1.0
+        assert arm["evidence_grounding_reference_presence"] == 1.0
+        assert sum(sum(r.values()) for r in arm["confusion_matrix"].values()) == 24
     assisted = out["results"]["knowledge_assisted"]
     baseline = out["results"]["baseline_no_knowledge"]
     # The approved-probe knowledge exists precisely to cut these false positives.
     assert assisted["precision"] >= baseline["precision"]
     assert out["experiment"]["dataset_cases"] == 24
+
+
+def test_corrected_metric_definitions():
+    out = run(Path(__file__).parent / "fixtures" / "corpus_eval.jsonl",
+              Path(__file__).parent / "fixtures" / "knowledge_fixture.json")
+    base = out["results"]["baseline_no_knowledge"]
+    # With proper TN (all non-positive not predicted positive), the baseline
+    # FPR is 8 FP / (8 FP + 8 TN) = 0.5 -- not the previously reported 1.0.
+    assert base["fp"] == 8 and base["tn"] == 8 and base["false_positive_rate"] == 0.5
+    assert out["evaluator_type"] == "reference_offline_harness_not_deployed"
 
 
 def test_retrieval_only_uses_approved_knowledge():

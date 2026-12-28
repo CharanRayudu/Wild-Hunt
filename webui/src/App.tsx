@@ -1,10 +1,11 @@
 import { useState } from "react";
-import { getAnalysis, getClusters, getKnowledge, getPlan, getReport, getStatus, runAutomation, runOfflineAnalysis, type Report } from "./horse";
+import { approveKnowledge, getAllKnowledge, getAnalysis, getClusters, getKnowledge, getKnowledgeInterpretations, getKnowledgeVersions, getPlan, getReport, getStatus, revokeKnowledge, runAutomation, runOfflineAnalysis, type Report } from "./horse";
 
 // HORSE oversight WebUI (section 15/Table 19): engagement overview, scope ledger,
 // evidence browser, review workbench, status & audit, reports.
 export default function App() {
   const [engagementId, setEngagementId] = useState("");
+  const [knowledgeId, setKnowledgeId] = useState("");
   const [report, setReport] = useState<Report | null>(null);
   const [status, setStatus] = useState<string>("");
   const [error, setError] = useState<string>("");
@@ -49,7 +50,27 @@ export default function App() {
         </button>{" "}
         <button onClick={async () => { try { setStatus(JSON.stringify(await getKnowledge(engagementId))); } catch (e) { setError(String(e)); } }}>
           Approved knowledge (provenance)
+        </button>{" "}
+        <button onClick={async () => { try { setStatus(JSON.stringify(await getAllKnowledge(engagementId))); } catch (e) { setError(String(e)); } }}>
+          All knowledge (supervision)
         </button>
+        <div>
+          <label>Knowledge ID{" "}
+            <input value={knowledgeId} onChange={(e) => setKnowledgeId(e.target.value)} size={40} />
+          </label>{" "}
+          <button onClick={async () => { try { setStatus(JSON.stringify(await approveKnowledge(knowledgeId))); } catch (e) { setError(String(e)); } }}>
+            Approve (reviewer)
+          </button>{" "}
+          <button onClick={async () => { try { setStatus(JSON.stringify(await revokeKnowledge(knowledgeId, "revoked from WebUI supervision"))); } catch (e) { setError(String(e)); } }}>
+            Revoke
+          </button>{" "}
+          <button onClick={async () => { try { setStatus(JSON.stringify(await getKnowledgeVersions(knowledgeId))); } catch (e) { setError(String(e)); } }}>
+            Version history
+          </button>{" "}
+          <button onClick={async () => { try { setStatus(JSON.stringify(await getKnowledgeInterpretations(knowledgeId))); } catch (e) { setError(String(e)); } }}>
+            Linked interpretations
+          </button>
+        </div>
       </section>
       {error && <p role="alert" style={{ color: "crimson" }}>{error}</p>}
       {status && (<section><h2>Engagement status</h2><pre>{status}</pre></section>)}

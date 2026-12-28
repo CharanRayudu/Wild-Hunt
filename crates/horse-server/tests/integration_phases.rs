@@ -347,6 +347,24 @@ async fn knowledge_governance() {
     // Revocation consistency: revoked knowledge is never retrieved again.
     knowledge::revoke_knowledge(&pool, "sup-kg", Role::Supervisor, kid, "superseded by policy").await.unwrap();
     assert!(knowledge::retrieve_knowledge(&pool, ea, "probe", 4000).await.unwrap().is_empty());
+    // Exact version provenance: immutable history v1 -> v2 with actors/reasons.
+    let versions = knowledge::list_versions(&pool, kid).await.unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0]["version"], 1);
+    assert_eq!(versions[1]["body"], "corrected guidance");
+    assert!(versions[0]["source_refs"].as_array().unwrap().len() == 1, "version must capture source refs");
+    // Transactional audit: approve + correct + revoke each left an audit row
+    // committed with the transition (queried after the fact from audit_events).
+    for op in ["approve_knowledge", "correct_knowledge", "revoke_knowledge"] {
+        let n: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_events WHERE operation=$1 AND object_id=$2")
+            .bind(op).bind(kid.to_string()).fetch_one(&pool).await.unwrap();
+        assert!(n.0 >= 1, "missing transactional audit for {op}");
+    }
+    // Hard budget: an approved item larger than the budget is never returned.
+    let big = knowledge::propose_knowledge(&pool, "rev", Role::IndependentReviewer, eb, "big", &"x".repeat(500), "reviewer_note", &[]).await.unwrap();
+    let big_id: Uuid = big["id"].as_str().unwrap().parse().unwrap();
+    knowledge::approve_knowledge(&pool, "rev", Role::IndependentReviewer, big_id).await.unwrap();
+    assert!(knowledge::retrieve_knowledge(&pool, eb, "", 100).await.unwrap().is_empty(), "hard budget must exclude oversized item");
     // Untrusted evidence handling: analysis treats instruction-like evidence as
     // data; it files only proposed interpretations and creates no claims.
     let before: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM claims WHERE engagement_id=$1").bind(ea).fetch_one(&pool).await.unwrap();
@@ -356,4 +374,16 @@ async fn knowledge_governance() {
     assert_eq!(before.0, after.0, "offline analysis must not create claims or change dispositions");
     let st: (String,) = sqlx::query_as("SELECT status FROM interpretations WHERE engagement_id=$1 LIMIT 1").bind(ea).fetch_one(&pool).await.unwrap();
     assert_eq!(st.0, "proposed");
+    // Revoked-knowledge identification: propose+approve fresh knowledge, run
+    // analysis (which uses it), revoke it, and the interpretations must be
+    // identifiable as associated with revoked knowledge.
+    let k2 = knowledge::propose_knowledge(&pool, "rev", Role::IndependentReviewer, ea, "rev link", "HealthCheckProbe revocation link", "review_decision", &[oids[0]]).await.unwrap();
+    let k2id: Uuid = k2["id"].as_str().unwrap().parse().unwrap();
+    knowledge::approve_knowledge(&pool, "rev", Role::IndependentReviewer, k2id).await.unwrap();
+    knowledge::run_offline_analysis(&pool, "ai", Role::AiService, ea).await.unwrap();
+    knowledge::revoke_knowledge(&pool, "rev", Role::IndependentReviewer, k2id, "withdrawn").await.unwrap();
+    let linked = knowledge::interpretations_for_knowledge(&pool, k2id).await.unwrap();
+    assert_eq!(linked["knowledge_status"], "revoked");
+    assert!(!linked["interpretations"].as_array().unwrap().is_empty());
+    assert_eq!(linked["interpretations"][0]["associated_knowledge_revoked"], true);
 }

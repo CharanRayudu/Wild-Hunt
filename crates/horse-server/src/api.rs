@@ -144,6 +144,28 @@ async fn list_knowledge(State(s): State<AppState>, Path(id): Path<Uuid>, Query(q
     let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     Ok(Json(serde_json::json!(knowledge::retrieve_knowledge(&s.pool, id, q.query.as_deref().unwrap_or(""), q.budget.unwrap_or(4000)).await?)))
 }
+async fn list_versions(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?;
+    let _ = (a, r);
+    Ok(Json(serde_json::json!(knowledge::list_versions(&s.pool, id).await?)))
+}
+async fn knowledge_interpretations(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?;
+    let _ = (a, r);
+    Ok(Json(knowledge::interpretations_for_knowledge(&s.pool, id).await?))
+}
+async fn list_all_knowledge(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    // Supervision view (P2): all statuses, oversight/reviewer roles only.
+    let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
+    if !matches!(r, Role::IndependentReviewer | Role::Supervisor | Role::SecurityArchitect) {
+        return Err(HorseError::Denied("knowledge supervision requires reviewer/supervisor/architect".into()));
+    }
+    let rows: Vec<(Uuid, String, String, i32, Option<String>)> = sqlx::query_as(
+        "SELECT id,title,approval_status,version,approved_by FROM knowledge_items WHERE engagement_id=$1 ORDER BY updated_at DESC")
+        .bind(id).fetch_all(&s.pool).await.map_err(unavailable)?;
+    Ok(Json(serde_json::json!(rows.into_iter().map(|(id, title, st, v, by)| serde_json::json!({
+        "id": id, "title": title, "approval_status": st, "version": v, "approved_by": by })).collect::<Vec<_>>())))
+}
 async fn run_analysis(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; require(r, auth_mod::Action::RunAnalysis)?; guard(&s, id, &a, r).await?;
     Ok(Json(knowledge::run_offline_analysis(&s.pool, &a, r, id).await?))
@@ -221,6 +243,9 @@ pub fn router(pool: PgPool, auth_cfg: auth_mod::AuthConfig) -> Router {
         .route("/knowledge/{id}/revoke", post(revoke_knowledge))
         .route("/knowledge/{id}/correct", post(correct_knowledge))
         .route("/engagements/{id}/analysis", post(run_analysis).get(list_analysis))
+        .route("/knowledge/{id}/versions", get(list_versions))
+        .route("/knowledge/{id}/interpretations", get(knowledge_interpretations))
+        .route("/engagements/{id}/knowledge/all", get(list_all_knowledge))
         .with_state(AppState { pool, auth: auth_cfg })
 }
 

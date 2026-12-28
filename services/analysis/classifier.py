@@ -1,4 +1,9 @@
-"""HORSE AI evidence-analysis boundary (WP-06, Table 15: Python + Pydantic).
+"""DEPLOYED analysis boundary (WP-06, Table 15: Python + Pydantic).
+
+This module mirrors the deployed horse-server offline analysis behavior.
+It is NOT the reference evaluator: evaluation/evaluate.py is an offline
+measurement harness whose numbers describe fixture performance of a
+reference predictor, not live deployed behavior. Keep them distinct.
 
 The ONLY Python component in the stack (§11). Read-only redacted evidence in,
 provisional claims out — over the same HTTP API as every other client.

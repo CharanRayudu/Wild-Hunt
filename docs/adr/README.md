@@ -117,3 +117,16 @@ independently tested / deferred / failed.
 Nothing in 5A regresses the Phase 1-4.1 gates; all remain mandatory in
 `scripts/run-acceptance.*` and CI, now including `knowledge_governance`.
 CI evidence: GitHub Actions run 52359031042 on `main` (commit d6d0d45) passed: backend-acceptance including all mandatory gates and the offline evaluation step, plus webui.
+
+## Phase 5A follow-up corrections (2026-12-28)
+
+| Priority item | Classification | Evidence | Note |
+|---|---|---|---|
+| Reference evaluator vs deployed behavior (P0) | Implemented | `evaluation/README.md`; `evaluator_type: reference_offline_harness_not_deployed` in every result artifact; deployed path named explicitly | The harness never measures the live HTTP/DB path; reporting it as deployed accuracy would be a category error |
+| Correct metric interpretation (P0) | Implemented, tested | Corrected TN definition: baseline FPR is **0.5** (8 FP / 8 TN), not the previously reported 1.0; 3x3 confusion matrices sum to dataset size (asserted); reviewer agreement split into exact (0.50 -> 0.8333) and confirmation (0.6667 -> 1.0); grounding renamed `evidence_grounding_reference_presence` | Earlier Phase 5A FPR figure is superseded by this correction |
+| Exact version provenance (P1) | Implemented, independently tested | Migration 0006 adds source_refs + status to version rows; `knowledge_governance` asserts v1->v2 history with refs and actors | Pre-0006 version rows keep `[]` refs; new versions are exact |
+| Atomic governance transitions + audit (P1) | Implemented, independently tested | Approve/revoke converted to single transactions with in-tx audit; test counts audit rows for approve/correct/revoke | Denied-transition auditing remains at the error layer |
+| Declared resource budgets (P1) | Implemented, tested | Hard budget unit test (oversized first item excluded); integration hard-budget retrieval case; analysis caps via HORSE_ANALYSIS_MAX_OBSERVATIONS / HORSE_ANALYSIS_TOKEN_BUDGET with `incomplete_budget` status | Default budgets: 200 observations / 20k tokens per run |
+| Interpretations of revoked knowledge (P1) | Implemented, independently tested | `GET /knowledge/{id}/interpretations`; test revokes after analysis and asserts `associated_knowledge_revoked: true` | Association is via the analysis run's knowledge set (run-level provenance) |
+| Knowledge supervision interfaces (P2) | Implemented (build-verified) | WebUI: all-status supervision list, approve/revoke by ID, version history, linked interpretations; API requires reviewer/supervisor/architect for supervision list | UI verified by production build, not browser-driven tests |
+| Commit-specific evaluation artifacts (P2) | Implemented | `run-<dataset-sha8>-<commit8>.json` per run + `latest.json`; workspace-dirty flag recorded; CI uploads `evaluation-results-<sha>` artifact | Artifact records the commit of the code it measured; regenerate after committing code changes |

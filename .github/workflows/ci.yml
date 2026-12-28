@@ -70,6 +70,10 @@ jobs:
           python -m pytest evaluation/ -q
           python evaluation/evaluate.py > /tmp/eval.json
           python -c "import json; d=json.load(open('/tmp/eval.json')); assert d['results']['knowledge_assisted']['repeatability'] == 1.0"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evaluation-results-${{ github.sha }}
+          path: evaluation/results/*.json
 
   webui:
     runs-on: ubuntu-latest

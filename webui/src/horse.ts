@@ -95,6 +95,22 @@ export async function revokeKnowledge(knowledgeId: string, reason: string) {
   return r.json();
 }
 
+export async function getAllKnowledge(engagementId: string) {
+  const r = await fetch(`${API}/engagements/${engagementId}/knowledge/all`, { headers: headers("supervisor") });
+  if (!r.ok) throw new Error(`knowledge supervision failed: ${r.status}`);
+  return r.json();
+}
+export async function getKnowledgeVersions(knowledgeId: string) {
+  const r = await fetch(`${API}/knowledge/${knowledgeId}/versions`, { headers: headers("supervisor") });
+  if (!r.ok) throw new Error(`versions failed: ${r.status}`);
+  return r.json();
+}
+export async function getKnowledgeInterpretations(knowledgeId: string) {
+  const r = await fetch(`${API}/knowledge/${knowledgeId}/interpretations`, { headers: headers("supervisor") });
+  if (!r.ok) throw new Error(`knowledge interpretations failed: ${r.status}`);
+  return r.json();
+}
+
 export async function stopEngagement(engagementId: string) {
   const r = await fetch(`${API}/engagements/${engagementId}/stop`, {
     method: "POST", headers: headers("supervisor"),
