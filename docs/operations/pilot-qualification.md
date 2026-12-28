@@ -20,6 +20,8 @@ qualification.
   S3-compatible server, evaluation reproducibility.
 - `consistency-check` on a fresh engagement: 0 violations; seeded
   inconsistencies are detected (integration gate).
+- GitHub Actions run 52367384835 on `main` (commit 048835a) passed all
+  mandatory gates, the evaluation step, and the WebUI build.
 - Backup/restore drill + `verify-vault`: recovered artifacts verified.
 
 ## Known non-qualifying conditions (explicit)
