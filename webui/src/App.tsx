@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { approveKnowledge, getAllKnowledge, getAnalysis, getClusters, getKnowledge, getKnowledgeInterpretations, getKnowledgeVersions, getPlan, getReport, getStatus, reviewClaim, revokeKnowledge, runAutomation, runOfflineAnalysis, type Report } from "./horse";
+import { approveKnowledge, getAllKnowledge, getAnalysis, getClusters, getKnowledge, getKnowledgeInterpretations, getKnowledgeVersions, getLlmProviders, getPlan, getReport, getStatus, reviewClaim, revokeKnowledge, runAutomation, runOfflineAnalysis, setLlmSelection, type LlmProvider, type Report } from "./horse";
 
 // HORSE oversight WebUI (section 15/Table 19): engagement overview, scope ledger,
 // evidence browser, review workbench, status & audit, reports.
@@ -7,6 +7,8 @@ export default function App() {
   const [engagementId, setEngagementId] = useState("");
   const [knowledgeId, setKnowledgeId] = useState("");
   const [claimId, setClaimId] = useState("");
+  const [llmProviders, setLlmProviders] = useState<LlmProvider[]>([]);
+  const [llmChoice, setLlmChoice] = useState("");
   const [report, setReport] = useState<Report | null>(null);
   const [status, setStatus] = useState<string>("");
   const [error, setError] = useState<string>("");
@@ -72,6 +74,26 @@ export default function App() {
             Linked interpretations
           </button>
         </div>
+      </section>
+      <section aria-label="LLM provider settings">
+        <h2>LLM provider (experimental, optional)</h2>
+        <p>Endpoint, provider and API key are configured <strong>on the server</strong>
+           via <code>HORSE_LLM_PROVIDER</code> / <code>HORSE_LLM_BASE_URL</code> / <code>HORSE_LLM_API_KEY</code>.
+           Keys never appear here. This panel only selects among server-detected options.
+           The deployed default stays the deterministic offline classifier.</p>
+        <button onClick={async () => { try { const d = await getLlmProviders(); setLlmProviders(d.providers); setStatus(d.note); } catch (e) { setError(String(e)); } }}>
+          Detect providers &amp; models
+        </button>{" "}
+        <select value={llmChoice} onChange={(e) => setLlmChoice(e.target.value)}>
+          <option value="">Select provider / model</option>
+          {llmProviders.flatMap((p) => p.models.map((m) => (
+            <option key={`${p.name}:${m}`} value={`${p.name}:${m}`}>
+              {p.name} ({p.discovery}{p.api_key_configured ? ", key configured" : ", no key"}) — {m}
+            </option>)))}
+        </select>{" "}
+        <button onClick={async () => { try { const [provider, model] = llmChoice.split(":"); setStatus(JSON.stringify(await setLlmSelection(provider, model))); } catch (e) { setError(String(e)); } }}>
+          Save selection (supervisor)
+        </button>
       </section>
       <section aria-label="Claim review workbench">
         <h2>Review workbench</h2>

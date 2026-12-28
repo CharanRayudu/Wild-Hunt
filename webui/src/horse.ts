@@ -111,6 +111,19 @@ export async function getKnowledgeInterpretations(knowledgeId: string) {
   return r.json();
 }
 
+export interface LlmProvider { name: string; kind: string; base_url: string; api_key_configured: boolean; models: string[]; discovery: string }
+export async function getLlmProviders(): Promise<{ providers: LlmProvider[]; selected: { provider: string; model: string } | null; deployed_default: string; note: string }> {
+  const r = await fetch(`${API}/llm/providers`, { headers: headers("supervisor") });
+  if (!r.ok) throw new Error(`llm providers failed: ${r.status}`);
+  return r.json();
+}
+export async function setLlmSelection(provider: string, model: string) {
+  const r = await fetch(`${API}/llm/selection`, {
+    method: "POST", headers: headers("supervisor"), body: JSON.stringify({ provider, model }) });
+  if (!r.ok) throw new Error(`llm selection failed: ${r.status}`);
+  return r.json();
+}
+
 export async function stopEngagement(engagementId: string) {
   const r = await fetch(`${API}/engagements/${engagementId}/stop`, {
     method: "POST", headers: headers("supervisor"),

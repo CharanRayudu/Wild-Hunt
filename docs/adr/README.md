@@ -165,3 +165,21 @@ Controlled-pilot release: `docs/releases/pilot-v0.1.0.md`, tag
 `pilot-v0.1.0`. Fresh isolated pilot database verified clean
 (consistency 0, verify 0/0); the historical development database remains
 explicitly non-qualified.
+
+## LLM provider configuration (2026-12-28, experimental surface)
+
+- Configuration belongs on the server: `HORSE_LLM_PROVIDER`,
+  `HORSE_LLM_BASE_URL`, `HORSE_LLM_API_KEY` (or provider-specific env),
+  optional `HORSE_LLM_MODEL` / `HORSE_LLM_MODELS`. Keys are never
+  accepted from or returned to the browser (live-verified).
+- Autodetection: candidates come from server-side signals; model lists
+  are probed live (`/models`, `/api/tags`, 2s timeout) with explicit
+  `live|fallback|unavailable` outcomes. Verified live against a mock
+  OpenAI-compatible provider (models discovered, selection recorded,
+  key absent from responses) and in the browser test.
+- Selection: WebUI dropdown of detected provider/model options;
+  `POST /llm/selection` is supervisor/architect-only and audited.
+- The deployed default remains the deterministic offline classifier;
+  LLM-backed generation is not enabled in the controlled pilot. This
+  preserves the experimental-vs-demonstrated distinction: a selection
+  is configuration for future measured evaluation, not a capability claim.

@@ -29,6 +29,9 @@ await page.route("**/reports/*", (r) => r.fulfill({ json: fixtures.report }));
 await page.route("**/engagements/*/analysis", (r) =>
   r.fulfill({ json: r.request().method() === "POST" ? { analysis_run_id: "a1", status: "completed" } : fixtures.analysis }));
 await page.route("**/engagements/*/knowledge", (r) => r.fulfill({ json: fixtures.knowledge }));
+await page.route("**/llm/providers", (r) => r.fulfill({ json: {
+  providers: [{ name: "openai-compatible", kind: "openai", base_url: "http://fixture/v1", api_key_configured: true, models: ["fixture-model-a"], discovery: "live" }],
+  selected: null, deployed_default: "deterministic-offline", note: "keys stay on the server" } }));
 
 const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
@@ -38,7 +41,11 @@ await page.getByRole("button", { name: "Load status & report" }).click();
 await page.getByText("Coverage ledger (unknown/excluded stay visible)").waitFor();
 await page.getByRole("button", { name: "Run offline analysis" }).click();
 await page.getByRole("button", { name: "Approved knowledge (provenance)" }).click();
+await page.getByRole("button", { name: "Detect providers & models" }).click();
+await page.locator("option", { hasText: "fixture-model-a" }).waitFor({ state: "attached" });
 const reviewVisible = await page.getByRole("heading", { name: "Review workbench" }).isVisible();
+const llmVisible = await page.getByRole("heading", { name: "LLM provider (experimental, optional)" }).isVisible();
+if (!llmVisible) errors.push("llm panel not visible");
 const knowledgeVisible = await page.getByRole("heading", { name: "Offline analysis & knowledge (Phase 5A)" }).isVisible();
 mkdirSync("browser-test-results", { recursive: true });
 await page.screenshot({ path: "browser-test-results/supervision.png", fullPage: true });

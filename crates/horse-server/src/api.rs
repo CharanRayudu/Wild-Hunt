@@ -5,10 +5,11 @@ use axum::{extract::{Path, Query, State}, http::HeaderMap, routing::{get, post},
 use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
-use crate::{auth as auth_mod, automation, consistency, error::{HorseError, Result}, knowledge, models::Role, policy, services};
+use crate::{auth as auth_mod, automation, consistency, error::{HorseError, Result}, knowledge, llm, models::Role, policy, services};
 
 #[derive(Clone)]
-pub struct AppState { pub pool: PgPool, pub auth: auth_mod::AuthConfig }
+pub struct AppState { pub pool: PgPool, pub auth: auth_mod::AuthConfig,
+    pub llm_selection: std::sync::Arc<tokio::sync::RwLock<Option<(String, String)>>> }
 
 /// Authenticated principal (Phase 1): role comes from the server-side
 /// credential, never from a client-supplied role declaration alone.
@@ -58,6 +59,30 @@ async fn run_automation(State(s): State<AppState>, Path(id): Path<Uuid>, headers
 async fn get_clusters(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?; guard(&s, id, &a, r).await?;
     Ok(Json(automation::cluster_observations(&s.pool, id).await?))
+}
+
+#[derive(Deserialize)] pub struct LlmSelectionIn { provider: String, model: String }
+
+async fn get_llm_providers(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let _ = auth(&s, &headers)?;
+    let providers = llm::providers().await;
+    let selected = s.llm_selection.read().await.clone();
+    Ok(Json(serde_json::json!({
+        "providers": providers,
+        "selected": selected.map(|(p, m)| serde_json::json!({"provider": p, "model": m})),
+        "deployed_default": "deterministic-offline",
+        "note": "API keys are configured on the server (HORSE_LLM_*/provider env), never in the browser. LLM-backed analysis is experimental and not the deployed default."
+    })))
+}
+async fn set_llm_selection(State(s): State<AppState>, headers: HeaderMap, Json(b): Json<LlmSelectionIn>) -> Result<Json<serde_json::Value>> {
+    let (a, r) = auth(&s, &headers)?;
+    if !matches!(r, Role::Supervisor | Role::SecurityArchitect) {
+        return Err(HorseError::Denied("model selection requires supervisor/security_architect".into()));
+    }
+    *s.llm_selection.write().await = Some((b.provider.clone(), b.model.clone()));
+    policy::audit(&s.pool, &a, r.as_str(), "llm_selection", &b.model, "accepted").await?;
+    Ok(Json(serde_json::json!({"provider": b.provider, "model": b.model,
+        "note": "selection recorded for experimental evaluation; deployed default unchanged"})))
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -239,6 +264,8 @@ async fn get_audit(State(s): State<AppState>, headers: HeaderMap) -> Result<Json
 pub fn router(pool: PgPool, auth_cfg: auth_mod::AuthConfig) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/llm/providers", get(get_llm_providers))
+        .route("/llm/selection", post(set_llm_selection))
         .route("/engagements", post(create_engagement))
         .route("/engagements/{id}/scope", post(set_scope).get(get_scope))
         .route("/engagements/{id}/status", get(get_status))
@@ -268,7 +295,9 @@ pub fn router(pool: PgPool, auth_cfg: auth_mod::AuthConfig) -> Router {
         .route("/engagements/{id}/consistency", get(get_consistency))
         .route("/knowledge/{id}/interpretations", get(knowledge_interpretations))
         .route("/engagements/{id}/knowledge/all", get(list_all_knowledge))
-        .with_state(AppState { pool, auth: auth_cfg })
+        .with_state(AppState { pool, auth: auth_cfg, llm_selection: std::sync::Arc::new(tokio::sync::RwLock::new(
+            match (std::env::var("HORSE_LLM_PROVIDER"), std::env::var("HORSE_LLM_MODEL")) {
+                (Ok(p), Ok(m)) if !p.is_empty() && !m.is_empty() => Some((p, m)), _ => None })) })
 }
 
 pub async fn serve(pool: PgPool, auth_cfg: auth_mod::AuthConfig, port: u16) -> Result<()> {
