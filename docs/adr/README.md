@@ -161,6 +161,16 @@ or infrastructure are to be introduced without a separately approved ADR
 demonstrating a technical requirement that the frozen architecture
 cannot meet. Corrections within the existing components remain in scope.
 
+## Review, integrity, and list-honesty corrections (2026-12-28)
+
+| Finding | Classification | Evidence | Remaining limitation |
+|---|---|---|---|
+| 01 Authoritative rationale policy | Corrected, independently tested | `validate_rationale` in `review_claim`; missing/short rationale → 422 in `security_controls_regression`; unit test `rationale_policy_is_authoritative` | Historical reviews recorded before this rule may still have empty rationale |
+| 02 Human-visible review revision | Corrected, independently tested | Required `expected_revision`; stale/concurrent submit → 409; WebUI submits the inspected revision and blocks adjudication if the claim later changes | Does not add multi-reviewer assignment or locking UI beyond the revision contract |
+| 03 Granular evidence integrity states | Corrected, independently tested | `classify_integrity_status`; `review_and_integrity_contract` distinguishes `unavailable` vs `integrity_failure` vs `expired`; UI shows `verification_pending` while retrieval is in flight | Storage transport errors are reported as `unavailable`, not as a separate outage class |
+| 04 Page-local filtering | Documented and shown in UI | DataTable hint states that search applies to the loaded page | Global search/server-side sorting remain P3 scalability work |
+| 05 Enterprise identity | Deferred production backlog | Pilot bearer token in `sessionStorage`; ADR-003 IdP/OIDC still deferred | Requires centralized IdP, session expiry/revocation, secure storage, credential rotation, org isolation, and session auditing before production qualification |
+
 Controlled-pilot release: `docs/releases/pilot-v0.1.0.md`, tag
 `pilot-v0.1.0`. Fresh isolated pilot database verified clean
 (consistency 0, verify 0/0); the historical development database remains

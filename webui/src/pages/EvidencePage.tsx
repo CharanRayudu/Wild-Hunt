@@ -2,13 +2,13 @@ import { useQuery } from "@tanstack/react-query";
 import { createColumnHelper } from "@tanstack/react-table";
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { ShieldCheck, ShieldAlert } from "lucide-react";
 import { api } from "../lib/api";
 import { useEngagement } from "../lib/auth";
 import { statusTone } from "../lib/status";
 import { Badge, Card, Mono } from "../components/ui/primitives";
 import { DataTable } from "../components/DataTable";
 import { Empty, ErrorView, Loading, NeedEngagement } from "../components/StateViews";
+import { IntegrityBadge } from "../components/IntegrityBadge";
 import { PageHeader } from "../components/PageHeader";
 import { PaginationBar } from "../components/PaginationBar";
 import type { Observation } from "../lib/types";
@@ -65,6 +65,7 @@ export function EvidencePage() {
           <DataTable
             ariaLabel="Evidence observations"
             searchPlaceholder="Filter current page by source, summary, or digest"
+            filterHint="Search filters the currently loaded page only, not the full authorized observation dataset."
             data={page.items}
             selectedKey={(row) => row.id === selectedId}
             onRowClick={(row) => setSelectedId(row.id)}
@@ -98,15 +99,13 @@ export function EvidencePage() {
         <Card className="mt-5" aria-label="Evidence detail">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-base font-semibold text-slate-100">Evidence detail</h2>
-            {detail.isSuccess && (
-              <Badge tone={detail.data.integrity_verified ? "green" : "red"}>
-                {detail.data.integrity_verified ? (
-                  <span className="inline-flex items-center gap-1"><ShieldCheck size={12} /> Vault integrity verified</span>
-                ) : (
-                  <span className="inline-flex items-center gap-1"><ShieldAlert size={12} /> Integrity failed or missing</span>
-                )}
-              </Badge>
-            )}
+            {detail.isSuccess ? (
+              <IntegrityBadge status={detail.data.integrity_status} />
+            ) : detail.isLoading ? (
+              <IntegrityBadge status="verification_pending" />
+            ) : selectedObs ? (
+              <IntegrityBadge status="unavailable" />
+            ) : null}
           </div>
 
           {detail.isLoading && <Loading label="Verifying vault integrity and loading detail" />}
@@ -122,9 +121,9 @@ export function EvidencePage() {
                 <div>
                   <dt className="text-xs text-slate-400">Publication eligibility</dt>
                   <dd>
-                    {detail.data.integrity_verified
+                    {detail.data.integrity_status === "verified"
                       ? <span className="text-emerald-300">Eligible when linked to reviewer-confirmed claim</span>
-                      : <span className="text-red-300">Ineligible — findings referencing this evidence are withheld</span>}
+                      : <span className="text-red-300">Ineligible — findings referencing this evidence are withheld ({detail.data.integrity_status.replaceAll("_", " ")})</span>}
                   </dd>
                 </div>
               </dl>

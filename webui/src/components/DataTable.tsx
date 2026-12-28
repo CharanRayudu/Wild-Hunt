@@ -6,12 +6,21 @@ interface Props<T> {
   data: T[];
   columns: ColumnDef<T, any>[];
   searchPlaceholder?: string;
+  filterHint?: string;
   onRowClick?: (row: T) => void;
   selectedKey?: (row: T) => boolean;
   ariaLabel: string;
 }
 
-export function DataTable<T>({ data, columns, searchPlaceholder = "Search records", onRowClick, selectedKey, ariaLabel }: Props<T>) {
+export function DataTable<T>({
+  data,
+  columns,
+  searchPlaceholder = "Search records",
+  filterHint = "Search filters the records currently loaded in this table, not a server-side global search.",
+  onRowClick,
+  selectedKey,
+  ariaLabel,
+}: Props<T>) {
   const [globalFilter, setGlobalFilter] = useState("");
   const table = useReactTable({
     data,
@@ -31,6 +40,7 @@ export function DataTable<T>({ data, columns, searchPlaceholder = "Search record
           value={globalFilter}
           onChange={(e) => setGlobalFilter(e.target.value)}
         />
+        <p className="mt-1 text-xs text-slate-400">{filterHint}</p>
       </div>
       <div className="overflow-x-auto rounded-lg border border-slate-700/70">
         <table className="w-full text-left text-sm" aria-label={ariaLabel}>

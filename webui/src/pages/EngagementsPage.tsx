@@ -46,6 +46,7 @@ export function EngagementsPage() {
           <DataTable
             ariaLabel="Authorized engagements"
             searchPlaceholder="Filter current page by fixture, owner, or ID"
+            filterHint="Search filters the currently loaded page only, not the full authorized engagement dataset."
             data={page.items}
             selectedKey={(row) => row.id === engagementId}
             onRowClick={(e) => {

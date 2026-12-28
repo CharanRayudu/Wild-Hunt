@@ -1,12 +1,13 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { CheckCircle2, HelpCircle, Lock, ShieldAlert, ShieldCheck, XCircle } from "lucide-react";
+import { CheckCircle2, HelpCircle, Lock, XCircle } from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth, useEngagement } from "../lib/auth";
 import { canAdjudicateClaims } from "../lib/permissions";
 import { statusTone } from "../lib/status";
 import { Badge, Button, Card, Mono, Textarea } from "../components/ui/primitives";
 import { Empty, ErrorView, Loading, NeedEngagement } from "../components/StateViews";
+import { IntegrityBadge } from "../components/IntegrityBadge";
 import { PageHeader } from "../components/PageHeader";
 import type { Claim } from "../lib/types";
 
@@ -27,6 +28,8 @@ export function ReviewPage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // Claim-specific rationale drafts — never shared across claims, never auto-filled.
   const [rationales, setRationales] = useState<Record<string, string>>({});
+  // Revision the reviewer actually inspected, distinct from a later refresh.
+  const [inspectedRevisions, setInspectedRevisions] = useState<Record<string, number>>({});
   const [validationError, setValidationError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
@@ -41,6 +44,14 @@ export function ReviewPage() {
   }, [claims, selectedId]);
 
   const selectedClaim: Claim | null = claims.find((c) => c.id === selectedId) ?? null;
+  useEffect(() => {
+    if (!selectedClaim) return;
+    setInspectedRevisions((prev) =>
+      prev[selectedClaim.id] === undefined ? { ...prev, [selectedClaim.id]: selectedClaim.revision } : prev
+    );
+  }, [selectedClaim]);
+  const inspectedRevision = selectedClaim ? (inspectedRevisions[selectedClaim.id] ?? selectedClaim.revision) : null;
+  const revisionChanged = !!selectedClaim && inspectedRevision !== null && selectedClaim.revision !== inspectedRevision;
 
   const reviewsQuery = useQuery({
     queryKey: ["claim-reviews", selectedClaim?.id],
@@ -63,12 +74,17 @@ export function ReviewPage() {
   const currentRationale = selectedClaim ? (rationales[selectedClaim.id] ?? "") : "";
 
   const submitReview = useMutation({
-    mutationFn: (v: { id: string; decision: string; rationale: string }) =>
-      api.review(v.id, v.decision, v.rationale),
+    mutationFn: (v: { id: string; decision: string; rationale: string; expectedRevision: number }) =>
+      api.review(v.id, v.decision, v.rationale, v.expectedRevision),
     onSuccess: (_data, vars) => {
-      setFeedback({ kind: "ok", text: `Decision recorded (${vars.decision}) for claim ${vars.id.slice(0, 8)}….` });
+      setFeedback({ kind: "ok", text: `Decision recorded (${vars.decision}) for claim ${vars.id.slice(0, 8)}… at inspected revision ${vars.expectedRevision}.` });
       setValidationError(null);
       setRationales((prev) => ({ ...prev, [vars.id]: "" }));
+      setInspectedRevisions((prev) => {
+        const next = { ...prev };
+        delete next[vars.id];
+        return next;
+      });
       qc.invalidateQueries({ queryKey: ["status", engagementId] });
       qc.invalidateQueries({ queryKey: ["report", engagementId] });
       qc.invalidateQueries({ queryKey: ["claim-reviews", vars.id] });
@@ -79,7 +95,11 @@ export function ReviewPage() {
   });
 
   function handleAdjudicate(decision: "confirmed" | "rejected" | "inconclusive") {
-    if (!selectedClaim) return;
+    if (!selectedClaim || inspectedRevision === null) return;
+    if (revisionChanged) {
+      setValidationError(`This claim is now at revision ${selectedClaim.revision}. You inspected revision ${inspectedRevision}. Re-inspect the current revision before adjudicating.`);
+      return;
+    }
     const trimmed = currentRationale.trim();
     if (trimmed.length < MIN_RATIONALE_LEN) {
       setValidationError(`Explicit human rationale is required (at least ${MIN_RATIONALE_LEN} characters). Generic placeholder text is never substituted.`);
@@ -87,7 +107,7 @@ export function ReviewPage() {
     }
     setValidationError(null);
     setFeedback(null);
-    submitReview.mutate({ id: selectedClaim.id, decision, rationale: trimmed });
+    submitReview.mutate({ id: selectedClaim.id, decision, rationale: trimmed, expectedRevision: inspectedRevision });
   }
 
   if (!engagementId) return <NeedEngagement />;
@@ -142,6 +162,7 @@ export function ReviewPage() {
                     aria-selected={isSelected}
                     onClick={() => {
                       setSelectedId(c.id);
+                      setInspectedRevisions((prev) => ({ ...prev, [c.id]: c.revision }));
                       setValidationError(null);
                       setFeedback(null);
                     }}
@@ -177,7 +198,10 @@ export function ReviewPage() {
                         {selectedClaim.status === "unreviewed" ? "Provisional (not a finding)" : selectedClaim.status}
                       </Badge>
                     </div>
-                    <span className="text-xs text-slate-400">Revision {selectedClaim.revision}</span>
+                    <span className="text-xs text-slate-400">
+                      Inspecting revision {inspectedRevision ?? selectedClaim.revision}
+                      {revisionChanged ? ` · current revision ${selectedClaim.revision}` : ""}
+                    </span>
                   </div>
                   <dl className="mt-3 grid gap-2 text-xs sm:grid-cols-2">
                     <div><dt className="text-slate-400">Claim ID</dt><dd><Mono>{selectedClaim.id}</Mono></dd></div>
@@ -205,17 +229,11 @@ export function ReviewPage() {
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <Mono>{oid}</Mono>
                               {eq?.isSuccess ? (
-                                <Badge tone={eq.data.integrity_verified ? "green" : "red"}>
-                                  {eq.data.integrity_verified ? (
-                                    <span className="inline-flex items-center gap-1"><ShieldCheck size={12} /> Vault verified</span>
-                                  ) : (
-                                    <span className="inline-flex items-center gap-1"><ShieldAlert size={12} /> Integrity failed</span>
-                                  )}
-                                </Badge>
+                                <IntegrityBadge status={eq.data.integrity_status} />
                               ) : eq?.isLoading ? (
-                                <span className="text-slate-400">Verifying integrity…</span>
+                                <IntegrityBadge status="verification_pending" />
                               ) : (
-                                <Badge tone="red">Evidence unavailable</Badge>
+                                <IntegrityBadge status="unavailable" />
                               )}
                             </div>
                             {eq?.isSuccess && (
@@ -268,8 +286,24 @@ export function ReviewPage() {
                     {selectedClaim.status === "unreviewed" ? "Independent reviewer decision" : "Record superseding review revision"}
                   </h3>
                   <p className="mt-1 text-xs text-slate-400">
-                    Explain how the supporting evidence establishes (or fails to establish) the requirement violation. A non-empty rationale is required; no default text is ever substituted.
+                    Explain how the supporting evidence establishes (or fails to establish) the requirement violation. A rationale of at least {MIN_RATIONALE_LEN} characters is required by the server for every client; no default text is ever substituted. This decision applies to inspected revision {inspectedRevision ?? selectedClaim.revision}.
                   </p>
+                  {revisionChanged && (
+                    <div className="mt-2 rounded-md border border-amber-800/70 bg-amber-950/40 p-2 text-xs text-amber-200" role="status">
+                      This claim changed after you opened it (inspected revision {inspectedRevision}, current revision {selectedClaim.revision}). Re-inspect the current revision before recording a decision.
+                      <div className="mt-2">
+                        <Button
+                          variant="outline"
+                          onClick={() => {
+                            setInspectedRevisions((prev) => ({ ...prev, [selectedClaim.id]: selectedClaim.revision }));
+                            setValidationError(null);
+                          }}
+                        >
+                          Re-inspect current revision
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                   <div className="mt-3">
                     <label htmlFor={`rationale-${selectedClaim.id}`} className="mb-1 block text-xs font-medium text-slate-300">
                       Review rationale for claim <Mono>{selectedClaim.id.slice(0, 12)}…</Mono>
@@ -297,13 +331,13 @@ export function ReviewPage() {
                     </p>
                   )}
                   <div className="mt-3 flex flex-wrap gap-2">
-                    <Button disabled={!reviewerAllowed || submitReview.isPending} onClick={() => handleAdjudicate("confirmed")}>
+                    <Button disabled={!reviewerAllowed || submitReview.isPending || revisionChanged} onClick={() => handleAdjudicate("confirmed")}>
                       <CheckCircle2 size={15} /> Confirm finding
                     </Button>
-                    <Button variant="outline" disabled={!reviewerAllowed || submitReview.isPending} onClick={() => handleAdjudicate("rejected")}>
+                    <Button variant="outline" disabled={!reviewerAllowed || submitReview.isPending || revisionChanged} onClick={() => handleAdjudicate("rejected")}>
                       <XCircle size={15} /> Reject
                     </Button>
-                    <Button variant="ghost" disabled={!reviewerAllowed || submitReview.isPending} onClick={() => handleAdjudicate("inconclusive")}>
+                    <Button variant="ghost" disabled={!reviewerAllowed || submitReview.isPending || revisionChanged} onClick={() => handleAdjudicate("inconclusive")}>
                       <HelpCircle size={15} /> Mark inconclusive
                     </Button>
                   </div>

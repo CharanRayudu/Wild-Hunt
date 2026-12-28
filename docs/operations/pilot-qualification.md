@@ -46,3 +46,10 @@ governance as implemented.
 NO-GO for: production data, multi-tenant hosting, unattended operation
 without a supervisor able to stop/revoke, or any use outside
 owner-approved scope.
+
+## Production identity backlog (not qualified)
+Enterprise deployment still requires centralized identity management,
+session expiration, revocation, secure session storage, credential
+rotation, organization-level isolation, and security-relevant session
+auditing. The controlled-pilot bearer-token configuration does not
+satisfy those requirements.

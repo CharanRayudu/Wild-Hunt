@@ -123,8 +123,11 @@ await page.getByLabel(/Confirmed findings \(selected\): 0 \(Verified zero confir
 mkdirSync("browser-test-results", { recursive: true });
 await page.screenshot({ path: "browser-test-results/mock-overview-desktop.png", fullPage: true });
 
+await nav.getByRole("link", { name: "Evidence" }).click();
+await page.getByText(/Search filters the currently loaded page only, not the full authorized observation dataset/).waitFor();
 await nav.getByRole("link", { name: "Review Workbench" }).click();
-await page.getByText("Vault verified").first().waitFor();
+await page.getByText("Verified", { exact: true }).first().waitFor();
+await page.getByText(/Inspecting revision 1/).waitFor();
 await page.getByRole("button", { name: /Confirm finding/ }).click();
 await page.getByText(/Explicit human rationale is required/).waitFor();
 await page.screenshot({ path: "browser-test-results/mock-review-desktop.png", fullPage: true });

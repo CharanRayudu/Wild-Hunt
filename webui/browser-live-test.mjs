@@ -133,11 +133,13 @@ await page.getByLabel(/Awaiting review \(selected\): 2/).waitFor();
 await nav.getByRole("link", { name: "Evidence" }).click();
 await page.getByText(/Showing all 2 of 2 observations \(complete\)/).waitFor();
 await page.getByText("500 stack trace SQL syntax disclosure").click();
-await page.getByText("Vault integrity verified").waitFor();
+await page.getByText("Verified", { exact: true }).waitFor();
+await page.getByText(/currently loaded page only/).waitFor();
 
 // 5. Two-pane Independent Review Workbench: validation, per-claim rationale, adjudication, history
 await nav.getByRole("link", { name: "Review Workbench" }).click();
-await page.getByText("Vault verified").first().waitFor();
+await page.getByText("Verified", { exact: true }).first().waitFor();
+await page.getByText(/Inspecting revision 1/).waitFor();
 // Empty rationale must fail validation and not submit
 await page.getByRole("button", { name: /Confirm finding/ }).click();
 await page.getByText(/Explicit human rationale is required/).waitFor();

@@ -46,6 +46,7 @@ export function AuditPage() {
           <DataTable
             ariaLabel="Audit events"
             searchPlaceholder="Filter current page by actor, operation, or object"
+            filterHint="Search filters the currently loaded page only, not the full audit dataset."
             data={q.data.items}
             columns={[
               ac.accessor("operation", { header: "Operation", cell: (c) => <Badge tone="teal">{c.getValue()}</Badge> }),

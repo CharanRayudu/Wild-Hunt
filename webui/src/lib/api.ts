@@ -101,8 +101,8 @@ export const api = {
   redacted: (obsId: string, engId: string) =>
     req<ObservationDetail>(`/observations/${obsId}/redacted?engagement_id=${engId}`),
   claimReviews: (claimId: string) => req<{ claim_id: string; reviews: ClaimReview[] }>(`/claims/${claimId}/reviews`),
-  review: (claimId: string, decision: string, rationale: string) =>
-    req(`/claims/${claimId}/reviews`, { method: "POST", body: JSON.stringify({ decision, rationale }) }),
+  review: (claimId: string, decision: string, rationale: string, expectedRevision: number) =>
+    req(`/claims/${claimId}/reviews`, { method: "POST", body: JSON.stringify({ decision, rationale, expected_revision: expectedRevision }) }),
   knowledgeAll: (id: string) => req<KnowledgeItem[]>(`/engagements/${id}/knowledge/all`),
   knowledgeApproved: (id: string) => req<KnowledgeItem[]>(`/engagements/${id}/knowledge`),
   approveKnowledge: (id: string) => req(`/knowledge/${id}/approve`, { method: "POST" }),

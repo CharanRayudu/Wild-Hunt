@@ -34,7 +34,7 @@ fn require(role: Role, action: auth_mod::Action) -> Result<()> {
 #[derive(Deserialize)] pub struct RequirementIn { req_code: String, applicability: Option<String> }
 #[derive(Deserialize)] pub struct ObservationIn { engagement_id: Uuid, source_id: String, content: String, fixture_revision: Option<String>, suite_version: Option<String>, summary: Option<String> }
 #[derive(Deserialize)] pub struct ClaimIn { engagement_id: Uuid, requirement_id: Uuid, observation_ids: Vec<Uuid>, uncertainty: Option<String>, alternative_explanation: Option<String>, model_version: Option<String> }
-#[derive(Deserialize)] pub struct ReviewIn { decision: String, rationale: Option<String> }
+#[derive(Deserialize)] pub struct ReviewIn { decision: String, rationale: Option<String>, expected_revision: Option<i32> }
 #[derive(Deserialize)] pub struct CoverageIn { requirement_id: Uuid, status: String, reason: Option<String>, scope_item: Option<String> }
 #[derive(Deserialize)] pub struct ReportQuery { format: Option<String> }
 #[derive(Deserialize)] pub struct PageQuery { limit: Option<i64>, offset: Option<i64> }
@@ -212,7 +212,7 @@ async fn review_claim(State(s): State<AppState>, Path(id): Path<Uuid>, headers: 
         .fetch_optional(&s.pool).await.map_err(unavailable)?;
     let (eng_id,) = eng.ok_or_else(|| HorseError::NotFound("unknown claim".into()))?;
     require(r, auth_mod::Action::ReviewClaim)?; guard(&s, eng_id, &a, r).await?;
-    Ok(Json(services::review_claim(&s.pool, &a, r, id, &b.decision, b.rationale.as_deref()).await?))
+    Ok(Json(services::review_claim(&s.pool, &a, r, id, &b.decision, b.rationale.as_deref(), b.expected_revision).await?))
 }
 async fn list_claim_reviews(State(s): State<AppState>, Path(id): Path<Uuid>, headers: HeaderMap) -> Result<Json<serde_json::Value>> {
     let (a, r) = auth(&s, &headers)?;
@@ -337,10 +337,12 @@ async fn get_redacted(State(s): State<AppState>, Path(oid): Path<Uuid>, Query(q)
         "SELECT source_id, digest, summary, sanitization_status, artifact_ref, fixture_revision, suite_version, created_at FROM observations WHERE id=$1 AND engagement_id=$2")
         .bind(oid).bind(q.engagement_id).fetch_optional(&s.pool).await.map_err(unavailable)?;
     let (source, digest, summary, status, aref, fref, sver, at) = row.ok_or_else(|| HorseError::NotFound("observation not in this engagement".into()))?;
-    let integrity_verified = crate::vault::retrieve(q.engagement_id, &digest).await.is_ok();
+    let retrieve = crate::vault::retrieve(q.engagement_id, &digest).await;
     let disp: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT disposition, reason FROM evidence_dispositions WHERE observation_id=$1")
         .bind(oid).fetch_optional(&s.pool).await.map_err(unavailable)?;
+    let integrity_status = crate::vault::classify_integrity_status(&retrieve, disp.as_ref().map(|d| d.0.as_str()));
+    let integrity_verified = integrity_status == "verified";
     let claims: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
         "SELECT c.id, c.status, r.req_code, c.revision FROM claims c JOIN requirements r ON r.id=c.requirement_id WHERE c.engagement_id=$1 AND c.observation_ids @> ARRAY[$2] ORDER BY c.created_at DESC")
         .bind(q.engagement_id).bind(oid).fetch_all(&s.pool).await.map_err(unavailable)?;
@@ -348,7 +350,7 @@ async fn get_redacted(State(s): State<AppState>, Path(oid): Path<Uuid>, Query(q)
         "id": oid, "source_id": source, "digest": digest, "summary": summary,
         "sanitization_status": status, "artifact_ref": aref, "fixture_revision": fref,
         "suite_version": sver, "created_at": at, "content": "[redacted]",
-        "integrity_status": if integrity_verified { "verified" } else { "failed_or_missing" },
+        "integrity_status": integrity_status,
         "integrity_verified": integrity_verified,
         "evidence_disposition": disp.as_ref().map(|d| d.0.as_str()).unwrap_or("available"),
         "disposition_reason": disp.and_then(|d| d.1),

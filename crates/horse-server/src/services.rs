@@ -104,14 +104,33 @@ pub async fn get_artifact(pool: &PgPool, engagement_id: Uuid, observation_id: Uu
     vault::retrieve(engagement_id, &digest).await
 }
 
+/// Authoritative adjudication contract shared by WebUI, TUI, CLI, and API
+/// clients. Frontend checks are convenience only; this is the business rule.
+pub const MIN_RATIONALE_CHARS: usize = 8;
+
+pub fn validate_rationale(rationale: Option<&str>) -> Result<String> {
+    let trimmed = rationale.unwrap_or("").trim();
+    if trimmed.chars().count() < MIN_RATIONALE_CHARS {
+        return Err(HorseError::Invalid(
+            "human rationale is required (at least 8 characters after trimming); generic placeholder text is never substituted".into()));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Independent adjudication (Table 7). Re-review creates a new revision (§14.1).
-pub async fn review_claim(pool: &PgPool, actor: &str, role: Role, claim_id: Uuid, decision: &str, rationale: Option<&str>) -> Result<serde_json::Value> {
+/// `expected_revision` is the claim revision the human actually inspected;
+/// a mismatch is a conflict, distinct from the database row lock.
+pub async fn review_claim(pool: &PgPool, actor: &str, role: Role, claim_id: Uuid, decision: &str,
+    rationale: Option<&str>, expected_revision: Option<i32>) -> Result<serde_json::Value> {
     if role != Role::IndependentReviewer {
         return Err(HorseError::Denied("only independent_reviewer may adjudicate claims".into()));
     }
     if !matches!(decision, "confirmed" | "rejected" | "inconclusive") {
         return Err(HorseError::Invalid(format!("invalid disposition: {decision}")));
     }
+    let rationale = validate_rationale(rationale)?;
+    let expected_revision = expected_revision.ok_or_else(|| HorseError::Invalid(
+        "expected_revision is required so the adjudicated claim revision is explicit".into()))?;
     // Transactional adjudication (Phase 3): lock the claim, snapshot the exact
     // evidence digests reviewed, then insert review + update claim atomically.
     let mut tx = pool.begin().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
@@ -119,6 +138,10 @@ pub async fn review_claim(pool: &PgPool, actor: &str, role: Role, claim_id: Uuid
         "SELECT revision, engagement_id, requirement_id, observation_ids FROM claims WHERE id=$1 FOR UPDATE")
         .bind(claim_id).fetch_optional(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     let (rev, _eng, req_id, obs_ids) = claim_row.ok_or_else(|| HorseError::NotFound("unknown claim".into()))?;
+    if expected_revision != rev {
+        return Err(HorseError::Conflict(format!(
+            "claim revision mismatch: inspected revision {expected_revision} but current revision is {rev}")));
+    }
     let obs_rows: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT id, digest, source_id FROM observations WHERE id = ANY($1) ORDER BY id")
         .bind(&obs_ids).fetch_all(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
@@ -126,13 +149,13 @@ pub async fn review_claim(pool: &PgPool, actor: &str, role: Role, claim_id: Uuid
     let snapshot = build_snapshot(claim_id, rev, req_id, &obs_rows);
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO reviews(id,claim_id,reviewer_id,decision,rationale,evidence_snapshot,claim_revision) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-        .bind(id).bind(claim_id).bind(actor).bind(decision).bind(rationale).bind(&snapshot).bind(rev)
+        .bind(id).bind(claim_id).bind(actor).bind(decision).bind(&rationale).bind(&snapshot).bind(rev)
         .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     sqlx::query("UPDATE claims SET status=$1, revision=revision+1 WHERE id=$2").bind(decision).bind(claim_id)
         .execute(&mut *tx).await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
     policy::audit_tx(&mut tx, actor, role.as_str(), "review_claim", &claim_id.to_string(), "accepted").await?;
     tx.commit().await.map_err(|e| HorseError::Unavailable(e.to_string()))?;
-    Ok(serde_json::json!({"id": id, "claim_id": claim_id, "decision": decision}))
+    Ok(serde_json::json!({"id": id, "claim_id": claim_id, "decision": decision, "reviewed_revision": rev, "claim_revision": rev + 1}))
 }
 
 /// JSON report (§5.3) + SARIF export (interchange, not proof of accuracy).
@@ -209,6 +232,14 @@ mod tests {
         tampered["observations"][0]["digest"] = serde_json::json!("0".repeat(64));
         assert!(!verify_snapshot(&tampered, &[oid], &db));
         assert!(!verify_snapshot_revision(&snap, &[oid], &db, Some(99)), "stale revision must not verify");
+    }
+    #[test]
+    fn rationale_policy_is_authoritative() {
+        assert!(validate_rationale(None).is_err());
+        assert!(validate_rationale(Some("")).is_err());
+        assert!(validate_rationale(Some("   short")).is_err());
+        assert!(validate_rationale(Some("1234567")).is_err());
+        assert_eq!(validate_rationale(Some("  sufficient  ")).unwrap(), "sufficient");
     }
     #[test]
     fn report_redaction_by_audience() {

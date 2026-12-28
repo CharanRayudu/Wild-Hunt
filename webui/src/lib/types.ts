@@ -112,7 +112,7 @@ export interface ObservationDetail {
   suite_version: string | null;
   created_at: string;
   content: string;
-  integrity_status: "verified" | "failed_or_missing";
+  integrity_status: "verified" | "unavailable" | "integrity_failure" | "verification_pending" | "expired";
   integrity_verified: boolean;
   evidence_disposition: string;
   disposition_reason: string | null;

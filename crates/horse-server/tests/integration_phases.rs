@@ -66,15 +66,15 @@ async fn phases_1_to_3_integration() {
     assert!(sqlx::query("UPDATE observations SET summary='tampered' WHERE id=$1").bind(oid).execute(&pool).await.is_err(), "immutable trigger");
     let claim = services::submit_claim(&pool, "ai", Role::AiService, eid, rid, &[oid], Some("heuristic"), None, Some("it")).await.unwrap();
     let cid: Uuid = claim["id"].as_str().unwrap().parse().unwrap();
-    services::review_claim(&pool, "rev-1", Role::IndependentReviewer, cid, "confirmed", Some("sufficient")).await.unwrap();
+    services::review_claim(&pool, "rev-1", Role::IndependentReviewer, cid, "confirmed", Some("sufficient"), Some(1)).await.unwrap();
     let report = services::build_report(&pool, eid).await.unwrap();
     assert_eq!(report["confirmed_findings"][0]["traceable"], true, "traceability must be computed incl. vault bytes");
     assert!(report["confirmed_findings"][0]["snapshot_hash"].as_str().unwrap().len() == 64);
     // Review-revision consistency: a later inconclusive review supersedes the
     // confirmed one (latest review wins); re-confirming restores the finding.
-    services::review_claim(&pool, "rev-1", Role::IndependentReviewer, cid, "inconclusive", Some("reconsidered")).await.unwrap();
+    services::review_claim(&pool, "rev-1", Role::IndependentReviewer, cid, "inconclusive", Some("reconsidered"), Some(2)).await.unwrap();
     assert_eq!(services::build_report(&pool, eid).await.unwrap()["confirmed_findings"].as_array().unwrap().len(), 0);
-    services::review_claim(&pool, "rev-1", Role::IndependentReviewer, cid, "confirmed", Some("sufficient on re-review")).await.unwrap();
+    services::review_claim(&pool, "rev-1", Role::IndependentReviewer, cid, "confirmed", Some("sufficient on re-review"), Some(3)).await.unwrap();
     assert_eq!(services::build_report(&pool, eid).await.unwrap()["confirmed_findings"][0]["traceable"], true);
     // Cancellation integrity: an in-flight run is terminated by stop, never completed.
     let running = Uuid::new_v4();
@@ -142,9 +142,21 @@ async fn security_controls_regression() {
     let (code, _) = call(router.clone(), "POST", &format!("/claims/{cid}/reviews"), Some("tok-ai"), Some("independent_reviewer"),
         Some(serde_json::json!({"decision":"confirmed"}))).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "spoofed reviewer role");
-    let (code, _) = call(router.clone(), "POST", &format!("/claims/{cid}/reviews"), Some("tok-rev"), None,
+    let (code, missing_rationale) = call(router.clone(), "POST", &format!("/claims/{cid}/reviews"), Some("tok-rev"), None,
+        Some(serde_json::json!({"decision":"confirmed","expected_revision":1}))).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "missing rationale must be rejected: {missing_rationale}");
+    let (code, short_rationale) = call(router.clone(), "POST", &format!("/claims/{cid}/reviews"), Some("tok-rev"), None,
+        Some(serde_json::json!({"decision":"confirmed","rationale":"short","expected_revision":1}))).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "short rationale must be rejected: {short_rationale}");
+    let (code, missing_rev) = call(router.clone(), "POST", &format!("/claims/{cid}/reviews"), Some("tok-rev"), None,
         Some(serde_json::json!({"decision":"confirmed","rationale":"sufficient"}))).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "missing expected_revision must be rejected: {missing_rev}");
+    let (code, _) = call(router.clone(), "POST", &format!("/claims/{cid}/reviews"), Some("tok-rev"), None,
+        Some(serde_json::json!({"decision":"confirmed","rationale":"sufficient","expected_revision":1}))).await;
     assert_eq!(code, StatusCode::OK);
+    let (code, stale) = call(router.clone(), "POST", &format!("/claims/{cid}/reviews"), Some("tok-rev"), None,
+        Some(serde_json::json!({"decision":"rejected","rationale":"stale revision must conflict","expected_revision":1}))).await;
+    assert_eq!(code, StatusCode::CONFLICT, "stale expected_revision must conflict: {stale}");
     // Review history & evidence detail endpoints enforce engagement isolation & redaction.
     let (code, rev_hist) = call(router.clone(), "GET", &format!("/claims/{cid}/reviews"), Some("tok-rev"), None, None).await;
     assert_eq!(code, StatusCode::OK);
@@ -171,6 +183,7 @@ async fn security_controls_regression() {
     let (code, red_obs) = call(router.clone(), "GET", &format!("/observations/{oid}/redacted?engagement_id={eid}"), Some("tok-rev"), None, None).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(red_obs["integrity_verified"], true);
+    assert_eq!(red_obs["integrity_status"], "verified");
     assert_eq!(red_obs["associated_claims"][0]["id"], cid);
     // LLM selection preserves model IDs with colons verbatim.
     let (code, llm_sel) = call(router.clone(), "POST", "/llm/selection", Some("tok-sup"), None,
@@ -284,7 +297,7 @@ async fn evidence_publication_gate() {
     let oid: Uuid = obs["id"].as_str().unwrap().parse().unwrap();
     let claim = services::submit_claim(&pool, "ai", Role::AiService, eid, rid, &[oid], None, None, Some("p41")).await.unwrap();
     let cid: Uuid = claim["id"].as_str().unwrap().parse().unwrap();
-    services::review_claim(&pool, "rev-pub", Role::IndependentReviewer, cid, "confirmed", Some("ok")).await.unwrap();
+    services::review_claim(&pool, "rev-pub", Role::IndependentReviewer, cid, "confirmed", Some("sufficient publication rationale"), Some(1)).await.unwrap();
     let ok_report = services::build_report(&pool, eid).await.unwrap();
     assert_eq!(ok_report["publication"], "publishable");
     assert_eq!(ok_report["confirmed_findings"].as_array().unwrap().len(), 1);
@@ -527,4 +540,82 @@ async fn consistency_and_deployed_behavior() {
     let trs = knowledge::list_transitions(&pool, kid).await.unwrap();
     let seq: Vec<&str> = trs.iter().map(|x| x["to_status"].as_str().unwrap()).collect();
     assert_eq!(seq, vec!["proposed", "approved", "revoked"]);
+}
+
+#[tokio::test]
+async fn review_and_integrity_contract() {
+    let _g = db_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let pool = mandatory_pool();
+    migrate(&pool).await;
+    let s = Uuid::new_v4().simple().to_string();
+    let s = &s[..8];
+    let (sup, own, suite, ai, rev) =
+        (format!("sup-{s}"), format!("owner-{s}"), format!("suite-{s}"), format!("ai-{s}"), format!("rev-{s}"));
+    let cfg = horse_server::auth::AuthConfig::from_tokens(&[
+        (&sup, "supervisor", "tok-sup-ric"), (&own, "application_owner", "tok-owner-ric"),
+        (&suite, "approved_test_service", "tok-suite-ric"), (&ai, "ai_service", "tok-ai-ric"),
+        (&rev, "independent_reviewer", "tok-rev-ric")]);
+    let router = api::router(pool.clone(), cfg);
+
+    let (code, eng) = call(router.clone(), "POST", "/engagements", Some("tok-sup-ric"), None,
+        Some(serde_json::json!({"fixture_id": format!("fx-ric-{s}")}))).await;
+    assert_eq!(code, StatusCode::OK);
+    let eid = eng["id"].as_str().unwrap().to_string();
+    for (actor, role) in [(&own, "application_owner"), (&suite, "approved_test_service"), (&ai, "ai_service")] {
+        let (code, _) = call(router.clone(), "POST", &format!("/engagements/{eid}/members"), Some("tok-sup-ric"), None,
+            Some(serde_json::json!({"actor": actor, "engagement_role": role}))).await;
+        assert_eq!(code, StatusCode::OK);
+    }
+    let (code, _) = call(router.clone(), "POST", &format!("/engagements/{eid}/scope"), Some("tok-owner-ric"), None,
+        Some(serde_json::json!({"name": format!("fx-ric-{s}"), "disposition":"included"}))).await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, req) = call(router.clone(), "POST", &format!("/engagements/{eid}/requirements"), Some("tok-sup-ric"), None,
+        Some(serde_json::json!({"req_code":"ASVS-RIC"}))).await;
+    assert_eq!(code, StatusCode::OK);
+    let rid = req["id"].as_str().unwrap().to_string();
+    let (code, obs) = call(router.clone(), "POST", "/observations", Some("tok-suite-ric"), None,
+        Some(serde_json::json!({"engagement_id": eid, "source_id": format!("fx-ric-{s}"), "content":"ric evidence bytes", "summary":"ric"}))).await;
+    assert_eq!(code, StatusCode::OK);
+    let oid = obs["id"].as_str().unwrap().to_string();
+    let digest = obs["digest"].as_str().unwrap().to_string();
+    let (code, claim) = call(router.clone(), "POST", "/claims", Some("tok-ai-ric"), None,
+        Some(serde_json::json!({"engagement_id": eid, "requirement_id": rid, "observation_ids":[oid]}))).await;
+    assert_eq!(code, StatusCode::OK);
+    let cid = claim["id"].as_str().unwrap().to_string();
+
+    // Concurrent reviewers inspecting the same revision: one succeeds, the
+    // other is rejected because the human-visible revision no longer matches.
+    let body = serde_json::json!({"decision":"confirmed","rationale":"concurrent reviewer rationale","expected_revision":1});
+    let review_uri = format!("/claims/{cid}/reviews");
+    let (a, b) = tokio::join!(
+        call(router.clone(), "POST", &review_uri, Some("tok-rev-ric"), None, Some(body.clone())),
+        call(router.clone(), "POST", &review_uri, Some("tok-rev-ric"), None, Some(body)));
+    let codes = [a.0, b.0];
+    assert!(codes.contains(&StatusCode::OK), "one concurrent review must succeed: {codes:?}");
+    assert!(codes.contains(&StatusCode::CONFLICT), "the other concurrent review must conflict: {codes:?}");
+
+    let vault_dir = std::env::var("HORSE_VAULT_DIR").unwrap();
+    let artifact = format!("{}/{}/{}.bin", vault_dir, eid, digest);
+    let (code, verified) = call(router.clone(), "GET", &format!("/observations/{oid}/redacted?engagement_id={eid}"), Some("tok-rev-ric"), None, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(verified["integrity_status"], "verified");
+
+    std::fs::remove_file(&artifact).unwrap();
+    let (code, missing) = call(router.clone(), "GET", &format!("/observations/{oid}/redacted?engagement_id={eid}"), Some("tok-rev-ric"), None, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(missing["integrity_status"], "unavailable", "missing vault bytes must not look like tampering");
+    assert_eq!(missing["integrity_verified"], false);
+
+    std::fs::write(&artifact, b"tampered-ric-bytes").unwrap();
+    let (code, tampered) = call(router.clone(), "GET", &format!("/observations/{oid}/redacted?engagement_id={eid}"), Some("tok-rev-ric"), None, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(tampered["integrity_status"], "integrity_failure", "hash mismatch must be distinct from unavailability");
+    assert_eq!(tampered["integrity_verified"], false);
+
+    sqlx::query("INSERT INTO evidence_dispositions(observation_id,disposition,reason,marked_by) VALUES ($1,'expired','retention window elapsed','sup-ric')")
+        .bind(oid.parse::<Uuid>().unwrap()).execute(&pool).await.unwrap();
+    let (code, expired) = call(router.clone(), "GET", &format!("/observations/{oid}/redacted?engagement_id={eid}"), Some("tok-rev-ric"), None, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(expired["integrity_status"], "expired");
+    assert_eq!(expired["integrity_verified"], false);
 }

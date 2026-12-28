@@ -30,6 +30,18 @@ impl LocalFileStore {
 
 pub fn verify_integrity(data: &[u8], expected_digest: &str) -> bool { digest_hex(data) == expected_digest }
 
+/// Distinguish vault retrieve outcomes for operational diagnosis.
+/// `expired` is a retention disposition and takes precedence over retrieve
+/// results so a retention decision is not reported as tampering or outage.
+pub fn classify_integrity_status(retrieve: &Result<Vec<u8>>, disposition: Option<&str>) -> &'static str {
+    if disposition == Some("expired") { return "expired"; }
+    match retrieve {
+        Ok(_) => "verified",
+        Err(HorseError::Conflict(_)) => "integrity_failure",
+        Err(_) => "unavailable",
+    }
+}
+
 #[async_trait::async_trait]
 impl ArtifactStore for LocalFileStore {
     async fn put(&self, engagement_id: Uuid, digest: &str, data: &[u8]) -> Result<String> {
@@ -207,6 +219,13 @@ mod tests {
         store.put(eng, &digest, data).await.unwrap();
         assert_eq!(store.get(eng, &digest).await.unwrap(), data);
         std::fs::write(root.join(eng.to_string()).join(format!("{digest}.bin")), b"tampered").unwrap();
-        assert!(store.get(eng, &digest).await.is_err(), "tampered artifact must fail integrity");
+        let tampered = store.get(eng, &digest).await;
+        assert!(matches!(tampered, Err(HorseError::Conflict(_))), "tampered artifact must fail integrity");
+        assert_eq!(classify_integrity_status(&tampered, None), "integrity_failure");
+        let missing = store.get(eng, &digest_hex(b"absent")).await;
+        assert!(matches!(missing, Err(HorseError::Unavailable(_))), "missing artifact must be unavailable");
+        assert_eq!(classify_integrity_status(&missing, None), "unavailable");
+        assert_eq!(classify_integrity_status(&Ok(data.to_vec()), Some("expired")), "expired");
+        assert_eq!(classify_integrity_status(&Ok(data.to_vec()), None), "verified");
     }
 }

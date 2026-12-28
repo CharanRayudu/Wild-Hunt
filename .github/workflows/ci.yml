@@ -61,6 +61,7 @@ jobs:
           grep -q "s3_real_server_integration ... ok" /tmp/it.log
           grep -q "knowledge_governance ... ok" /tmp/it.log
           grep -q "consistency_and_deployed_behavior ... ok" /tmp/it.log
+          grep -q "review_and_integrity_contract ... ok" /tmp/it.log
       - name: Offline evaluation framework (fixtures, reproducibility)
         run: |
           pip install pytest

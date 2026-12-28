@@ -108,7 +108,8 @@ describe("ReviewPage workbench (Finding 02)", () => {
     setupReview("independent_reviewer");
 
     await waitFor(() => expect(screen.getByText(/Summary for obs-1/)).toBeInTheDocument());
-    expect(screen.getByText("Vault verified")).toBeInTheDocument();
+    expect(screen.getByText("Verified")).toBeInTheDocument();
+    expect(screen.getByText(/Inspecting revision 1/)).toBeInTheDocument();
 
     // Clicking Confirm with empty rationale must show validation error and NOT submit.
     fireEvent.click(screen.getByRole("button", { name: /Confirm finding/ }));
@@ -125,7 +126,53 @@ describe("ReviewPage workbench (Finding 02)", () => {
     fireEvent.click(screen.getByRole("option", { name: /ASVS-1/ }));
     expect(screen.getByLabelText("Review rationale")).toHaveValue("Claim 1 specific rationale");
     fireEvent.click(screen.getByRole("button", { name: /Confirm finding/ }));
-    await waitFor(() => expect(reviewSpy).toHaveBeenCalledWith("claim-11111111-1111", "confirmed", "Claim 1 specific rationale"));
+    await waitFor(() => expect(reviewSpy).toHaveBeenCalledWith("claim-11111111-1111", "confirmed", "Claim 1 specific rationale", 1));
+  });
+
+  it("blocks adjudication when the inspected claim revision is no longer current", async () => {
+    const reviewSpy = vi.spyOn(api, "review").mockResolvedValue({});
+    sessionStorage.setItem("horse.token", "tok");
+    sessionStorage.setItem("horse.engagement", "e1");
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.spyOn(api, "session").mockResolvedValue({ actor: "u1", role: "independent_reviewer", deployed_engine: "deterministic-offline" });
+    const statusSpy = vi.spyOn(api, "status").mockResolvedValue({
+      engagement_id: "e1",
+      observations: 1,
+      claims: [{ id: "claim-11111111-1111", status: "unreviewed", requirement: "ASVS-1", revision: 1, observation_ids: ["obs-1"] }],
+      runs: [],
+      knowledge_by_status: [],
+    });
+    vi.spyOn(api, "redacted").mockResolvedValue({
+      id: "obs-1", source_id: "fixture-1", digest: "a".repeat(64), summary: "Summary for obs-1",
+      sanitization_status: "quarantined", artifact_ref: "vault://e1/obs-1", fixture_revision: "v1",
+      suite_version: "1", created_at: new Date().toISOString(), content: "[redacted]",
+      integrity_status: "verified", integrity_verified: true, evidence_disposition: "available",
+      disposition_reason: null, associated_claims: [],
+    });
+    vi.spyOn(api, "claimReviews").mockResolvedValue({ claim_id: "claim-11111111-1111", reviews: [] });
+    render(
+      <QueryClientProvider client={qc}>
+        <SessionAndEngagementProvider>
+          <MemoryRouter><ReviewPage /></MemoryRouter>
+        </SessionAndEngagementProvider>
+      </QueryClientProvider>
+    );
+    await waitFor(() => expect(screen.getByText(/Inspecting revision 1/)).toBeInTheDocument());
+    statusSpy.mockResolvedValue({
+      engagement_id: "e1",
+      observations: 1,
+      claims: [{ id: "claim-11111111-1111", status: "confirmed", requirement: "ASVS-1", revision: 2, observation_ids: ["obs-1"] }],
+      runs: [],
+      knowledge_by_status: [],
+    });
+    await qc.invalidateQueries({ queryKey: ["status", "e1"] });
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/current revision 2/));
+    expect(screen.getByRole("button", { name: /Confirm finding/ })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Review rationale"), { target: { value: "Claim 1 specific rationale" } });
+    fireEvent.click(screen.getByRole("button", { name: /Re-inspect current revision/ }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /Confirm finding/ })).not.toBeDisabled());
+    fireEvent.click(screen.getByRole("button", { name: /Confirm finding/ }));
+    await waitFor(() => expect(reviewSpy).toHaveBeenCalledWith("claim-11111111-1111", "confirmed", "Claim 1 specific rationale", 2));
   });
 
   it("disables adjudication controls with role notice for non-reviewer principals", async () => {
